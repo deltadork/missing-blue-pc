@@ -39,7 +39,7 @@ def load_settings() -> Settings:
     if not p.is_file():
         return Settings()
     try:
-        raw = json.loads(p.read_text("utf-8"))
+        raw = json.loads(p.read_text("utf-8-sig"))
         s = Settings()
         for k, v in raw.items():
             if hasattr(s, k):
@@ -165,7 +165,7 @@ def load_stats() -> StatsData:
     if not p.is_file():
         return StatsData()
     try:
-        raw = json.loads(p.read_text("utf-8"))
+        raw = json.loads(p.read_text("utf-8-sig"))
         return StatsData(
             play_seconds=float(raw.get("play_seconds", 0.0)),
             clears=int(raw.get("clears", 0)),

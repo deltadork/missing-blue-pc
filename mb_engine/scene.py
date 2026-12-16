@@ -438,6 +438,7 @@ class SceneCompositor:
         rgba = self._load_bg_rgba(bg_id)
         if rgba is None:
             return
+        hidden_by_fade = self._hold_black or self.fade_alpha >= 0.90
         if is_fx:
             self.water_fx_mode = 0
             self._ripples.clear()
@@ -465,7 +466,7 @@ class SceneCompositor:
         arr = _to_grayscale_rgba(rgba) if self.grayscale_mode else rgba
         new_surf = _rgba_to_surface(arr)
 
-        if instant or self.bg_surf is None:
+        if instant or hidden_by_fade or self.bg_surf is None:
             self.bg_rgba = rgba
             self.prev_bg_rgba = None
             self.bg_surf = new_surf

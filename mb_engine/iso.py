@@ -210,7 +210,7 @@ def _load_saved_iso_path() -> Optional[Path]:
     if not sf.is_file():
         return None
     try:
-        raw = json.loads(sf.read_text("utf-8"))
+        raw = json.loads(sf.read_text("utf-8-sig"))
         val = raw.get("iso_path", "")
         if val:
             return Path(val)
@@ -223,7 +223,7 @@ def _save_iso_path(p: Path) -> None:
     sf = _settings_file()
     try:
         sf.parent.mkdir(parents=True, exist_ok=True)
-        raw = json.loads(sf.read_text("utf-8")) if sf.is_file() else {}
+        raw = json.loads(sf.read_text("utf-8-sig")) if sf.is_file() else {}
         raw["iso_path"] = str(p)
         sf.write_text(json.dumps(raw, indent=2), encoding="utf-8")
     except Exception:
@@ -253,6 +253,7 @@ def find_iso(search_dir: Optional[str | os.PathLike[str]] = None) -> Path:
         base_dir,
         base_dir / "iso",
         base_dir / "data" / "iso",
+        base_dir.parent,
         Path.cwd(),
     ]
     seen: set[Path] = set()

@@ -61,6 +61,9 @@ class MissingBlueApp:
         self.iso_path = find_iso(iso_path)
         self.iso = MissingBlueIso(self.iso_path)
         self.settings: Settings = load_settings()
+        if self.settings.iso_path != str(self.iso_path):
+            self.settings.iso_path = str(self.iso_path)
+            save_settings(self.settings)
 
         pygame.mixer.pre_init(frequency=MIXER_RATE, size=-16, channels=2, buffer=1024)
         pygame.init()
@@ -1964,6 +1967,7 @@ class MissingBlueApp:
                 if self.wait_timer > 0:
                     self.wait_timer = max(0.0, self.wait_timer - dt)
                     if self.wait_timer <= 0:
+                        self.scene.fade_alpha = self.scene.fade_target
                         self._advance_vm()
 
                 if self.visible_chars < len(self.current_text):
