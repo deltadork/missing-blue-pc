@@ -230,16 +230,8 @@ class SceneCompositor:
                 bands = [(4, 29), (29, 54), (54, 79), (79, 105), (105, 131), (131, 157)]
                 assets["page_icons"] = []
                 for y0, y1 in bands:
-                    ic = np.ascontiguousarray(rgba31[y0:y1, 208:235]).astype(np.float32)
-                    # Boost contrast so folded pages are crisp white with high-contrast cutout fold
-                    lum = ic[:, :, :3].mean(axis=2)
-                    hi = lum > 135.0
-                    ic[hi, 0] = np.clip(ic[hi, 0] * 1.25 + 28.0, 0, 255)
-                    ic[hi, 1] = np.clip(ic[hi, 1] * 1.25 + 28.0, 0, 255)
-                    ic[hi, 2] = np.clip(ic[hi, 2] * 1.25 + 28.0, 0, 255)
-                    lo = (lum <= 135.0) & (ic[:, :, 3] > 20.0)
-                    ic[lo, :3] *= 0.65
-                    assets["page_icons"].append(_rgba_to_surface(ic.astype(np.uint8)))
+                    ic = np.ascontiguousarray(rgba31[y0:y1, 208:235])
+                    assets["page_icons"].append(_rgba_to_surface(ic))
                 pause_crops = {
                     "pause_bar_idle": (0, 0, 208, 41),
                     "pause_bar_active": (0, 44, 208, 95),

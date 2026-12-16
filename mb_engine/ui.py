@@ -788,8 +788,15 @@ class UIOverlay:
                     ih = max(18, int(font_px * 1.05))
                     iw = max(1, int(ih * frame.get_width() / frame.get_height()))
                     ic_s = pygame.transform.smoothscale(frame, (iw, ih))
-                    ix = min(bx + box_w - iw - 10, last_line_end[0])
-                    iy = last_line_end[1] - ih // 2
+                    if last_line_end[0] + iw <= bx + box_w - 8:
+                        ix = last_line_end[0]
+                        iy = last_line_end[1] - ih // 2
+                    elif y + ih <= by + box_h - 6:
+                        ix = bx + pad_x
+                        iy = y + (font_px - ih) // 2
+                    else:
+                        ix = bx + box_w - iw - 8
+                        iy = by + box_h - ih - 6
                     screen.blit(ic_s, (ix, iy))
                 else:
                     bob = int(round(math.sin(tick_ms / 180.0) * 2.0))
