@@ -8,27 +8,28 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pygame
+from PIL import Image, ImageFilter
 
 # 16-entry RGBA lookup table for Missing Blue's 4bpp anti-aliased PS2 bitmap font (AQDATA[1], 26x26)
-# Values 0 = transparent, 1..4 = dark outline/shadow halo, 5..15 = anti-aliased white glyph core
+# Values 0 = transparent, 1..4 = crisp dark outline, 5..15 = bright anti-aliased white glyph core
 _PS2_FONT_LUT = np.array(
     [
         [0, 0, 0, 0],        # 0: transparent
-        [0, 0, 0, 80],       # 1: outer shadow/halo
-        [0, 0, 0, 155],      # 2: mid shadow
+        [0, 0, 0, 70],       # 1: outer halo
+        [0, 0, 0, 145],      # 2: mid outline
         [0, 0, 0, 215],      # 3: inner outline
-        [0, 0, 0, 245],      # 4: solid black outline
-        [35, 35, 38, 250],   # 5
-        [64, 64, 68, 252],   # 6
-        [92, 92, 96, 255],   # 7
-        [118, 118, 122, 255],# 8
-        [142, 142, 146, 255],# 9
-        [164, 164, 168, 255],# 10
-        [182, 182, 186, 255],# 11
-        [198, 198, 202, 255],# 12
-        [212, 212, 216, 255],# 13
-        [224, 224, 228, 255],# 14
-        [234, 234, 238, 255],# 15: soft PS2 off-white core
+        [0, 0, 0, 248],      # 4: solid black outline
+        [52, 54, 58, 252],   # 5
+        [88, 90, 95, 255],   # 6
+        [124, 126, 130, 255],# 7
+        [156, 158, 162, 255],# 8
+        [182, 184, 188, 255],# 9
+        [204, 206, 210, 255],# 10
+        [222, 224, 228, 255],# 11
+        [235, 237, 240, 255],# 12
+        [244, 246, 249, 255],# 13
+        [250, 251, 254, 255],# 14
+        [254, 254, 255, 255],# 15: crisp white core
     ],
     dtype=np.uint8,
 )
@@ -42,7 +43,8 @@ class Ps2BitmapFont:
         self.glyph_size = glyph_size
         self.glyph_bytes = (glyph_size * glyph_size) // 2
         self.num_glyphs = len(raw_data) // self.glyph_bytes
-        self._cache: Dict[int, pygame.Surface] = {}
+        self._cache: Dict[int, np.ndarray] = {}
+        self._line_cache: Dict[Tuple[str, int, int], pygame.Surface] = {}
 
     def _char_to_index(self, ch: str) -> Optional[int]:
         if ch == " ":
@@ -59,7 +61,7 @@ class Ps2BitmapFont:
                 return idx
         return None
 
-    def get_glyph(self, ch: str) -> Optional[pygame.Surface]:
+    def get_glyph_rgba(self, ch: str) -> Optional[np.ndarray]:
         idx = self._char_to_index(ch)
         if idx is None:
             return None
@@ -71,9 +73,14 @@ class Ps2BitmapFont:
         pix[0::2] = g & 0x0F
         pix[1::2] = (g >> 4) & 0x0F
         rgba = _PS2_FONT_LUT[pix].reshape((self.glyph_size, self.glyph_size, 4))
-        surf = pygame.image.frombuffer(rgba.tobytes(), (self.glyph_size, self.glyph_size), "RGBA").convert_alpha()
-        self._cache[idx] = surf
-        return surf
+        self._cache[idx] = rgba
+        return rgba
+
+    def get_glyph(self, ch: str) -> Optional[pygame.Surface]:
+        rgba = self.get_glyph_rgba(ch)
+        if rgba is None:
+            return None
+        return pygame.image.frombuffer(rgba.tobytes(), (self.glyph_size, self.glyph_size), "RGBA").convert_alpha()
 
     def wrap_lines(self, text: str, max_chars: int = 23) -> List[str]:
         lines: List[str] = []
@@ -99,23 +106,41 @@ class Ps2BitmapFont:
     def render_line(self, text: str, target_px: int, advance_px: int = 26) -> pygame.Surface:
         if not text:
             return pygame.Surface((1, max(1, target_px)), pygame.SRCALPHA)
+        key = (text, target_px, advance_px)
+        cached = self._line_cache.get(key)
+        if cached is not None:
+            return cached
         gs = self.glyph_size
         raw_w = max(gs, (len(text) - 1) * advance_px + gs)
-        strip = pygame.Surface((raw_w, gs + 3), pygame.SRCALPHA)
+        raw_h = gs + 2
+        strip = np.zeros((raw_h, raw_w, 4), dtype=np.uint8)
         x = 0
         for ch in text:
-            surf = self.get_glyph(ch)
-            if surf is not None:
-                # Subtle 1px vertical shadow only; AQDATA[1] already carries the native 1..4 outline
-                sh = surf.copy()
-                sh.fill((0, 0, 0, 75), special_flags=pygame.BLEND_RGBA_MULT)
-                strip.blit(sh, (x, 1))
-                strip.blit(surf, (x, 0))
+            g_rgba = self.get_glyph_rgba(ch)
+            if g_rgba is not None:
+                # Composite cleanly without redundant vertical shadow smear so dense kanji gaps stay open
+                dst = strip[0:gs, x : x + gs]
+                a = g_rgba[:, :, 3:4].astype(np.uint16)
+                inv = 255 - a
+                dst[:, :, :3] = ((g_rgba[:, :, :3].astype(np.uint16) * a + dst[:, :, :3].astype(np.uint16) * inv) // 255).astype(np.uint8)
+                dst[:, :, 3:4] = np.minimum(255, a + ((dst[:, :, 3:4].astype(np.uint16) * inv) // 255)).astype(np.uint8)
             x += advance_px
         scale = target_px / float(gs)
         out_w = max(1, int(round(raw_w * scale)))
-        out_h = max(1, int(round((gs + 3) * scale)))
-        return pygame.transform.smoothscale(strip, (out_w, out_h))
+        out_h = max(1, int(round(raw_h * scale)))
+        pil_img = Image.fromarray(strip, mode="RGBA")
+        if out_w != raw_w or out_h != raw_h:
+            pil_img = pil_img.resize((out_w, out_h), Image.Resampling.LANCZOS)
+            # Subtle unsharp mask on RGB only to keep 26x26 kanji strokes razor-crisp
+            r, g, b, a_ch = pil_img.split()
+            rgb_sharp = Image.merge("RGB", (r, g, b)).filter(ImageFilter.UnsharpMask(radius=0.8, percent=75, threshold=4))
+            rs, gs_ch, bs = rgb_sharp.split()
+            pil_img = Image.merge("RGBA", (rs, gs_ch, bs, a_ch))
+        surf = pygame.image.frombuffer(pil_img.tobytes(), (out_w, out_h), "RGBA").convert_alpha()
+        if len(self._line_cache) > 128:
+            self._line_cache.clear()
+        self._line_cache[key] = surf
+        return surf
 
 HANGING_PUNCT = set("。、．，・：；！？）」』】〉》〕］｝ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮー")
 
