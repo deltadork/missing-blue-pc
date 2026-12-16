@@ -640,9 +640,9 @@ class UIOverlay:
             grad.set_alpha(int(255 * min(1.0, a * 1.35)))
             screen.blit(grad, (rect.x + cx - cur_w // 2, rect.y))
             fade_out = 1.0 - a
-            _blit_poly(min(1.0, ease * 1.18), (185, 192, 205, int(90 * fade_out)))
-            _blit_poly(max(0.14, ease * 0.72), (210, 218, 230, int(105 * fade_out)))
-            _blit_poly(max(0.08, ease * 0.42), (235, 240, 248, int(95 * fade_out)))
+            _blit_poly(min(1.0, ease * 1.18), (44, 46, 52, int(95 * fade_out)))
+            _blit_poly(max(0.14, ease * 0.72), (34, 36, 42, int(110 * fade_out)))
+            _blit_poly(max(0.08, ease * 0.42), (24, 26, 32, int(95 * fade_out)))
 
     def draw_textbox(
         self,
