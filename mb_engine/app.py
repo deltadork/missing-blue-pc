@@ -146,7 +146,7 @@ class MissingBlueApp:
         self._ed_return_bonus: bool = False
 
         self.running: bool = True
-        self._title_intro_t: float = 0.0
+        self._title_fade_t: float = 0.0
         self._tonkin_t: float = 0.0
         self._saves_cache: Optional[List[Optional[SaveState]]] = None
         self._flowchart_viewer: Optional[FlowchartViewer] = None
@@ -258,12 +258,9 @@ class MissingBlueApp:
         self._stop_opening_movie()
         self.ui.title_cursor = 0
         self.ui.title_ripple_t = 0.0
+        self._title_fade_t = 0.0
         self.audio.play_bgm(1, fade_ms=300)
-        if play_intro:
-            self.ui.mode = "title_intro"
-            self._title_intro_t = 0.0
-        else:
-            self.ui.mode = "title"
+        self.ui.mode = "title"
 
     def _prewarm_upcoming(self) -> None:
         code = self.vm.code
@@ -1857,17 +1854,9 @@ class MissingBlueApp:
                 pygame.display.flip()
                 continue
 
-            if self.ui.mode == "title_intro":
-                self._title_intro_t += dt
-                self.ui.draw_title_intro(self.screen, vp, self.scene.get_title_assets(), self._title_intro_t)
-                if self._title_intro_t >= 5.2:
-                    self.ui.mode = "title"
-                    self.ui.title_ripple_t = 0.0
-                pygame.display.flip()
-                continue
-
             if self.ui.mode == "title":
                 self.ui.title_ripple_t += dt
+                self._title_fade_t += dt
                 title_rects = self.ui.draw_title(
                     self.screen,
                     vp,
@@ -1877,6 +1866,11 @@ class MissingBlueApp:
                     pygame.time.get_ticks(),
                     title_assets=self.scene.get_title_assets(),
                 )
+                if self._title_fade_t < 0.55:
+                    a = int((1.0 - self._title_fade_t / 0.55) * 255)
+                    fade = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
+                    fade.fill((0, 0, 0, a))
+                    self.screen.blit(fade, vp.topleft)
                 self.ui.draw_toast(self.screen, vp)
                 pygame.display.flip()
                 continue
