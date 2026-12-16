@@ -1,0 +1,119 @@
+====================================================================
+  MISSING BLUE (PS2) — SPOILER-FREE ULTIMATE GUIDE
+====================================================================
+
+[1] CRITICAL WARNINGS (READ FIRST)
+--------------------------------------------------------------------
+1. PLAY RITZUKI SAYA (璃月 沙夜) LAST.
+   Her route holds the core answers to the entire game. Playing her
+   early spoils ~50% of the mystery in every other route.
+
+2. 100% ROUTE COMPLETION BUG (BLOCK 10C):
+   Do NOT enter Block 10C until you have cleared a pass through the
+   non-C routes first. Entering 10C early can lock you out of 100%
+   route completion.
+
+3. SAVE AT EVERY CHOICE:
+   The 3D Map tracks every visited block/branch. Make a habit of
+   saving at choices, picking one option, and reloading later to
+   fill the other branches if you want 100%.
+
+
+[2] RECOMMENDED PLAY ORDER (SPOILER-FREE)
+--------------------------------------------------------------------
+Tier 1 — Starter / Outer Routes (any order, or follow 1 -> 6):
+  1. 折坂 命   (Orisaka Mikoto)
+  2. 美角 唯芽 (Misumi Yume)
+  3. 神瞳 かりん (Kanzaki Karin) — first clear
+  4. 緋山 花乃香 (Hiyama Kanoka)
+  5. シーナ・アリール (Siena)
+  6. 八城 静乃 (Yashiro Shizuno)
+  7. 八城 静乃 (Yashiro Shizuno) — sub-route
+
+Tier 2 — Core Mystery Routes (save for the second half):
+  8. 丹雫 瑠羽奈 (Nishizuku Ruuna)
+  9. 春日 瑞希   (Kasuga Mizuki)
+ 10. 神瞳 かりん (Kanzaki Karin) — main route
+
+Tier 3 — Finale:
+ 11. 璃月 沙夜   (Ritsuki Saya)  <-- ALWAYS LAST among main heroines
+
+Tier 4 — Hidden Post-Game Scenarios:
+ 12. Ri・Sa.Revenge
+ 13. L.Link
+
+
+[3] HOW ROUTE BRANCHING & IPS WORK (A–F SYSTEM)
+--------------------------------------------------------------------
+- Your choices and IPS prompts during the first ~8 days push the
+  story along a 6-track spectrum from A to F:
+    * A / B (Green) = Reality-leaning
+    * C / D         = Middle / Mixed
+    * E / F (Red)   = Fantasy-leaning
+
+- General character alignment on A–F:
+    * Mikoto (命)    : A–B (pick grounded / realistic responses)
+    * Mizuki (瑞希)  : A–B
+    * Shizuno (静乃) : B area
+    * Yume (唯芽)    : D area
+    * Siena (シーナ) : E area
+    * Ruuna (瑠羽奈) : F area (most fantasy-leaning)
+
+- IPS (Image Projective System):
+  When the crystal/screen flashes and prompts □ (Square), reacting
+  or ignoring it shifts your A–F trajectory.
+
+- 3D Map:
+  Use the 3D Map in-game to see which Block (e.g. 10C, 11D, 19C)
+  you are currently in and which branches remain unvisited.
+
+- Note on minor choices:
+  Many everyday choices do not affect your ending—only key branch
+  and IPS choices steer you between A–F and character routes.
+
+
+[4] HIDDEN ROUTE UNLOCKS (NO ENDING NAMES)
+--------------------------------------------------------------------
+1. Ri・Sa.Revenge:
+   - Prerequisite: Clear ALL 8 of these specific ending scenes:
+       * Ruuna  : Scene 3357 & Scene 3356
+       * Saya   : Scene 3156 & Scene 3154
+       * Mizuki : Scene 3269 & Scene 3270
+       * Yume   : Scene 3336 & Scene 3337
+   - Trigger: Follow Yume's main path to Block 11D, then choose:
+       「ぬいぐるみが気になる。」
+
+2. L.Link:
+   - Prerequisite: Clear ALL endings for ALL characters.
+   - Trigger: Follow Saya's main path to Block 19C. A new 3rd choice
+     will appear where there used to be 2 choices. Pick:
+       「……わかんないよ、俺」
+
+
+[5] BONUS MENU & VOICE.TEST UNLOCKS
+--------------------------------------------------------------------
+- 3DMap / SE.Test : Unlocked from the start.
+- CG.Gallery      : Unlocks per character as soon as you see 1 CG
+                    for that character.
+- BonusTrack      : Collect 98 Complete Panels (CP) to unlock 3
+                    bonus music tracks at the bottom of BONUS.
+
+Voice.Test Submenus (requires all endings for that character + CP):
+  Siena     : Clear all Siena endings    + 10 CP
+  Yume      : Clear all Yume endings     + 15 CP
+  Shizuno   : Clear all Shizuno endings  + 20 CP
+  Mikoto    : Clear all Mikoto endings   + 30 CP
+  Kanoka    : Clear all Kanoka endings   + 35 CP
+  Ri・Sa    : Clear all Ri・Sa endings   + 40 CP
+  Momo      : Clear all Yume endings     + 45 CP
+  TeamMomo  : Clear all Shizuno endings  + 50 CP
+  Nao       : Clear all Mikoto endings   + 55 CP
+  Eris      : Clear all Karin endings    + 60 CP
+  Mally     : Clear all Siena endings    + 65 CP
+  Etc       : Clear Ruuna/Saya/Mizuki    + 70 CP
+  Effect    : Clear all Kanoka endings   + 75 CP
+  Karin     : Clear all Karin endings    + 80 CP
+  Mizuki    : Clear all Mizuki endings   + 85 CP
+  Ruuna     : Clear all Ruuna endings    + 90 CP
+  Saya      : Clear all Saya endings     + 95 CP
+====================================================================

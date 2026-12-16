@@ -1,0 +1,28 @@
+# Python & PyInstaller artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+.venv/
+venv/
+
+# Game data, ISOs, caches & local dumps (NEVER commit copyrighted assets)
+*.iso
+*.ISO
+*.bin
+*.cue
+*.wav
+*.ogg
+*.mp3
+data/
+missing_blue_300k_sample.txt
+missing_blue_500k_arcs.txt
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
