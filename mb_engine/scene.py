@@ -126,6 +126,9 @@ class SceneCompositor:
         self.sprite_layers: Dict[int, int] = {}
         self.sprite_surfs: Dict[int, pygame.Surface] = {}
         self.prev_sprite_surfs: Dict[int, pygame.Surface] = {}
+        self.sprite_rgba: Dict[int, np.ndarray] = {}
+        self.prev_sprite_rgba: Dict[int, np.ndarray] = {}
+        self._sprite_blend_box: Dict[int, Tuple[int, int, int, int]] = {}
         self.sprite_alpha: Dict[int, float] = {}
         self.sprite_speed: Dict[int, float] = {}
 
@@ -501,30 +504,48 @@ class SceneCompositor:
         surf = self._load_char(char_id)
         if surf is None:
             return
+        old_id = self.sprites.get(slot)
         old_surf = self.sprite_surfs.get(slot)
+        old_rgba = self.sprite_rgba.get(slot)
+        new_rgba = self._load_char_rgba(char_id)
         self.sprites[slot] = char_id
         self.sprite_layers[slot] = layer
         self.sprite_surfs[slot] = surf
-        rate = max(3.5, 4.5 + speed * 0.7)
+        if new_rgba is not None:
+            self.sprite_rgba[slot] = new_rgba
+        # Smooth ~11-frame (0.18s) crossfade at default speed=0; gentler for higher speed indices
+        rate = 5.5 if speed == 0 else max(1.8, 5.2 - speed * 0.32)
         self.sprite_speed[slot] = rate
-        if instant or (old_surf is not None and speed == 0):
+        if instant or (old_id == char_id and old_surf is not None):
             self.prev_sprite_surfs.pop(slot, None)
+            self.prev_sprite_rgba.pop(slot, None)
+            self._sprite_blend_box.pop(slot, None)
             self.sprite_alpha[slot] = 1.0
         else:
             if old_surf is not None:
                 self.prev_sprite_surfs[slot] = old_surf
+            if old_rgba is not None:
+                self.prev_sprite_rgba[slot] = old_rgba
+                if new_rgba is not None and old_rgba.shape == new_rgba.shape:
+                    union_a = (old_rgba[:, :, 3] > 0) | (new_rgba[:, :, 3] > 0)
+                    ys = np.flatnonzero(union_a.any(axis=1))
+                    xs = np.flatnonzero(union_a.any(axis=0))
+                    if len(ys) and len(xs):
+                        self._sprite_blend_box[slot] = (int(ys[0]), int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1)
             self.sprite_alpha[slot] = 0.0
 
     def hide_char(self, slot: int, instant: bool = False, speed: int = 0) -> None:
         self.sprites.pop(slot, None)
         self.prev_sprite_surfs.pop(slot, None)
+        self.prev_sprite_rgba.pop(slot, None)
         if instant:
             self.sprite_layers.pop(slot, None)
             self.sprite_surfs.pop(slot, None)
+            self.sprite_rgba.pop(slot, None)
             self.sprite_alpha.pop(slot, None)
             self.sprite_speed.pop(slot, None)
         elif slot in self.sprite_alpha:
-            self.sprite_speed[slot] = max(2.2, 3.0 + speed * 0.7)
+            self.sprite_speed[slot] = 5.0 if speed == 0 else max(1.8, 4.8 - speed * 0.30)
             self.sprite_alpha[slot] = -1.0
 
     def trigger_ips_flash(self) -> None:
@@ -537,6 +558,8 @@ class SceneCompositor:
         self.sprite_layers.clear()
         self.sprite_surfs.clear()
         self.prev_sprite_surfs.clear()
+        self.sprite_rgba.clear()
+        self.prev_sprite_rgba.clear()
         self.sprite_alpha.clear()
         self.sprite_speed.clear()
 
@@ -751,10 +774,13 @@ class SceneCompositor:
                 self.sprite_alpha[slot] = na
                 if na >= 1.0:
                     self.prev_sprite_surfs.pop(slot, None)
+                    self.prev_sprite_rgba.pop(slot, None)
         for slot in to_remove:
             self.sprite_layers.pop(slot, None)
             self.sprite_surfs.pop(slot, None)
             self.prev_sprite_surfs.pop(slot, None)
+            self.sprite_rgba.pop(slot, None)
+            self.prev_sprite_rgba.pop(slot, None)
             self.sprite_alpha.pop(slot, None)
             self.sprite_speed.pop(slot, None)
 
@@ -829,9 +855,43 @@ class SceneCompositor:
             surf = self.sprite_surfs[slot]
             alpha = max(0.0, min(1.0, self.sprite_alpha.get(slot, 1.0)))
             prev_surf = self.prev_sprite_surfs.get(slot)
-            if prev_surf is not None and alpha < 0.99:
-                self.canvas.blit(prev_surf, (0, 0))
-            if alpha >= 0.99:
+            prev_rgba = self.prev_sprite_rgba.get(slot)
+            cur_rgba = self.sprite_rgba.get(slot)
+            if (
+                prev_rgba is not None
+                and cur_rgba is not None
+                and prev_rgba.shape == cur_rgba.shape
+                and 0.0 < alpha < 0.99
+            ):
+                # Premultiplied-alpha crossfade cropped to tight sprite bbox (100% solid overlap, zero ghosting)
+                y0, y1, x0, x1 = self._sprite_blend_box.get(slot, (0, cur_rgba.shape[0], 0, cur_rgba.shape[1]))
+                p_sub = prev_rgba[y0:y1, x0:x1]
+                c_sub = cur_rgba[y0:y1, x0:x1]
+                t_i = int(alpha * 256)
+                inv = 256 - t_i
+                a0 = p_sub[:, :, 3:4].astype(np.uint32)
+                a1 = c_sub[:, :, 3:4].astype(np.uint32)
+                w0 = a0 * inv
+                w1 = a1 * t_i
+                wsum = w0 + w1
+                out = np.zeros_like(c_sub)
+                mask = wsum[:, :, 0] > 0
+                if np.any(mask):
+                    w0m = w0[mask]
+                    w1m = w1[mask]
+                    ws = wsum[mask]
+                    out[mask, :3] = ((p_sub[mask, :3].astype(np.uint32) * w0m + c_sub[mask, :3].astype(np.uint32) * w1m) // ws).astype(np.uint8)
+                    out[mask, 3] = (ws[:, 0] >> 8).astype(np.uint8)
+                self.canvas.blit(_rgba_to_surface(out), (x0, y0))
+            elif prev_surf is not None and alpha < 0.99:
+                p_tmp = prev_surf.copy()
+                p_tmp.set_alpha(int((1.0 - alpha) * 255))
+                self.canvas.blit(p_tmp, (0, 0))
+                if alpha > 0.0:
+                    tmp = surf.copy()
+                    tmp.set_alpha(int(alpha * 255))
+                    self.canvas.blit(tmp, (0, 0))
+            elif alpha >= 0.99:
                 self.canvas.blit(surf, (0, 0))
             elif alpha > 0.0:
                 tmp = surf.copy()
