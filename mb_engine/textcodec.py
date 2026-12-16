@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pygame
-from PIL import Image, ImageFilter
+from PIL import Image
 
 # 16-entry RGBA lookup table for Missing Blue's 4bpp anti-aliased PS2 bitmap font (AQDATA[1], 26x26)
 # Values 0 = transparent, 1..4 = crisp dark outline, 5..15 = bright anti-aliased white glyph core
@@ -130,12 +130,7 @@ class Ps2BitmapFont:
         out_h = max(1, int(round(raw_h * scale)))
         pil_img = Image.fromarray(strip, mode="RGBA")
         if out_w != raw_w or out_h != raw_h:
-            pil_img = pil_img.resize((out_w, out_h), Image.Resampling.LANCZOS)
-            # Subtle unsharp mask on RGB only to keep 26x26 kanji strokes razor-crisp
-            r, g, b, a_ch = pil_img.split()
-            rgb_sharp = Image.merge("RGB", (r, g, b)).filter(ImageFilter.UnsharpMask(radius=0.8, percent=75, threshold=4))
-            rs, gs_ch, bs = rgb_sharp.split()
-            pil_img = Image.merge("RGBA", (rs, gs_ch, bs, a_ch))
+            pil_img = pil_img.resize((out_w, out_h), Image.Resampling.BICUBIC)
         surf = pygame.image.frombuffer(pil_img.tobytes(), (out_w, out_h), "RGBA").convert_alpha()
         if len(self._line_cache) > 128:
             self._line_cache.clear()
