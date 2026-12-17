@@ -85,6 +85,7 @@ class SceneCompositor:
         self._asset_lock = threading.RLock()
         self._bg_rgba_cache: Dict[int, np.ndarray] = {}
         self._bg_thumb_cache: Dict[int, pygame.Surface] = {}
+        self._save_thumb_cache: Dict[Tuple, pygame.Surface] = {}
         self._char_rgba_cache: Dict[int, np.ndarray] = {}
         self._char_cache: Dict[int, pygame.Surface] = {}
         self._wipe_cache: Dict[int, np.ndarray] = {}
@@ -336,6 +337,42 @@ class SceneCompositor:
         if len(self._bg_thumb_cache) > 24:
             self._bg_thumb_cache.clear()
         self._bg_thumb_cache[bg_id] = thumb
+        return thumb
+
+    def get_save_thumb(
+        self,
+        bg_id: Optional[int],
+        sprites: Optional[Dict[int, int]] = None,
+        sprite_layers: Optional[Dict[int, int]] = None,
+        grayscale: bool = False,
+    ) -> Optional[pygame.Surface]:
+        """Return a cached 80x56 composite thumbnail (BG + active sprites + grayscale) for Save/Load cards."""
+        sp_dict = sprites or {}
+        lay_dict = sprite_layers or {}
+        if bg_id is None and not sp_dict:
+            return None
+        key = (
+            bg_id,
+            tuple(sorted((int(k), int(v), int(lay_dict.get(k, 0))) for k, v in sp_dict.items())),
+            bool(grayscale),
+        )
+        if key in self._save_thumb_cache:
+            return self._save_thumb_cache[key]
+        comp = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        comp.fill((0, 0, 0, 255))
+        if bg_id is not None:
+            rgba = self._load_bg_rgba(bg_id)
+            if rgba is not None:
+                arr = _to_grayscale_rgba(rgba) if grayscale else rgba
+                comp.blit(_rgba_to_surface(arr), (0, 0))
+        for slot in sorted(sp_dict.keys(), key=lambda s: (lay_dict.get(s, 0), s)):
+            csurf = self._load_char(sp_dict[slot])
+            if csurf is not None:
+                comp.blit(csurf, (0, 0))
+        thumb = pygame.transform.smoothscale(comp, (80, 56))
+        if len(self._save_thumb_cache) > 48:
+            self._save_thumb_cache.clear()
+        self._save_thumb_cache[key] = thumb
         return thumb
 
     def _load_wipe_aqdata(self, idx: int) -> Optional[np.ndarray]:

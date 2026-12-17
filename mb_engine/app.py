@@ -46,12 +46,25 @@ class StepSnapshot:
     script_id: int
     pc: int
     flags: int
+    call_stack: List[int]
     ram: bytes
     bg_id: Optional[int]
     sprites: Dict[int, int]
+    sprite_layers: Dict[int, int]
     bgm_id: Optional[int]
     text: str
     voice_id: Optional[int]
+    speaker_id: int
+    textbox_mode: int
+    pending_clear: bool
+    pending_newline: bool
+    grayscale: bool
+    water_fx: int
+    tint_color: Optional[Tuple[int, int, int, int]]
+    particle_mode: int
+    ips_armed: bool
+    in_ips_callback: bool
+    callback_pc: Optional[int]
 
 
 class MissingBlueApp:
@@ -420,12 +433,25 @@ class MissingBlueApp:
             script_id=self.vm.script_id,
             pc=self.vm.pc,
             flags=self.vm.flags,
+            call_stack=list(self.vm.call_stack),
             ram=bytes(self.vm.ram),
             bg_id=self.scene.current_bg_id,
             sprites=dict(self.scene.sprites),
+            sprite_layers=dict(self.scene.sprite_layers),
             bgm_id=self.current_bgm_id,
             text=self.current_text,
             voice_id=self.last_voice_id,
+            speaker_id=self.speaker_id,
+            textbox_mode=self.textbox_mode,
+            pending_clear=self.pending_clear,
+            pending_newline=self.pending_newline,
+            grayscale=self.scene.grayscale_mode,
+            water_fx=self.scene.water_fx_mode,
+            tint_color=self.scene.tint_color,
+            particle_mode=self.scene.particle_mode,
+            ips_armed=self.vm.ips_armed,
+            in_ips_callback=self.vm.in_ips_callback,
+            callback_pc=self.vm.callback_pc,
         )
         self.history.append(snap)
         if len(self.history) > 60:
@@ -440,15 +466,30 @@ class MissingBlueApp:
             self._load_script(prev.script_id)
         self.vm.pc = prev.pc
         self.vm.flags = prev.flags
+        self.vm.call_stack = list(prev.call_stack)
+        self.vm.ips_armed = prev.ips_armed
+        self.vm.in_ips_callback = prev.in_ips_callback
+        self.vm.callback_pc = prev.callback_pc
         self.vm.ram[:] = prev.ram
-        if prev.bg_id is not None and prev.bg_id != self.scene.current_bg_id:
+        self.ips_ready = bool(self.vm.ips_armed and self.vm.callback_pc is not None and not self.vm.in_ips_callback)
+        self.scene.reset_transient_fx()
+        self.scene.grayscale_mode = prev.grayscale
+        self.scene.water_fx_mode = prev.water_fx
+        self.scene.tint_color = prev.tint_color
+        self.scene.particle_mode = prev.particle_mode
+        if prev.bg_id is not None:
             self.scene.set_bg(prev.bg_id, instant=True)
         self.scene.clear_chars()
         for slot, cid in prev.sprites.items():
-            self.scene.show_char(slot, cid, instant=True)
+            self.scene.show_char(slot, cid, instant=True, layer=prev.sprite_layers.get(slot, 0))
         if prev.bgm_id is not None and prev.bgm_id != self.current_bgm_id:
             self.current_bgm_id = prev.bgm_id
             self.audio.play_bgm(prev.bgm_id)
+        self.speaker_id = prev.speaker_id
+        self.textbox_mode = prev.textbox_mode
+        self.ui.textbox_visible = bool(self.textbox_mode > 0)
+        self.pending_clear = prev.pending_clear
+        self.pending_newline = prev.pending_newline
         self.current_text = prev.text
         self.visible_chars = len(prev.text)
         self.waiting_click = True
@@ -469,6 +510,11 @@ class MissingBlueApp:
             textbox_mode=self.textbox_mode,
             grayscale=self.scene.grayscale_mode,
             water_fx=self.scene.water_fx_mode,
+            pending_clear=self.pending_clear,
+            pending_newline=self.pending_newline,
+            sprite_layers=self.scene.sprite_layers,
+            tint_color=self.scene.tint_color,
+            particle_mode=self.scene.particle_mode,
         )
         write_save(st)
         if self._saves_cache is not None and 0 <= slot < len(self._saves_cache):
@@ -537,12 +583,14 @@ class MissingBlueApp:
         self.scene.reset_transient_fx()
         self.scene.grayscale_mode = st.grayscale
         self.scene.water_fx_mode = st.water_fx
+        self.scene.tint_color = tuple(st.tint_color) if st.tint_color is not None and len(st.tint_color) == 4 else None
+        self.scene.particle_mode = int(st.particle_mode)
         self.scene.fade_alpha = 0.0
         self.scene.fade_target = 0.0
         if st.bg_id is not None:
             self.scene.set_bg(st.bg_id, instant=True)
         for slot, cid in st.sprites.items():
-            self.scene.show_char(slot, cid, instant=True)
+            self.scene.show_char(slot, cid, instant=True, layer=st.sprite_layers.get(slot, 0))
         if st.bgm_id is not None:
             self.current_bgm_id = st.bgm_id
             self.audio.play_bgm(st.bgm_id)
@@ -552,6 +600,8 @@ class MissingBlueApp:
         self.current_text = st.full_text or st.preview_text
         self.visible_chars = len(self.current_text)
         self.waiting_click = bool(self.current_text)
+        self.pending_clear = bool(st.pending_clear)
+        self.pending_newline = bool(st.pending_newline)
         self.textbox_mode = st.textbox_mode if st.textbox_mode > 0 else (1 if self.current_text else 0)
         self.ui.textbox_visible = bool(self.textbox_mode > 0)
         self.ui.textbox_open_t = 0.0
@@ -1188,16 +1238,6 @@ class MissingBlueApp:
                         if k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE, pygame.K_z, pygame.K_x):
                             self._finish_ending_movie()
 
-                    elif self.ui.mode == "title_intro":
-                        if k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE, pygame.K_z, pygame.K_x):
-                            self.ui.mode = "title"
-                            self.ui.title_ripple_t = 0.0
-
-                    elif self.ui.mode == "title_splash":
-                        if k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_z):
-                            self.audio.play_ui_sfx("confirm")
-                            self.ui.mode = "title"
-
                     elif self.ui.mode == "title":
                         if k == pygame.K_UP:
                             self.ui.title_cursor = (self.ui.title_cursor - 1) % len(title_items)
@@ -1210,7 +1250,7 @@ class MissingBlueApp:
                         elif k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_z):
                             self._activate_title(self.ui.title_cursor)
 
-                    elif self.ui.mode == "sysdata_prompt":
+                    elif self.ui.mode == "sysdata_prompt" and self._newgame_fade_t is None:
                         if k in (pygame.K_ESCAPE, pygame.K_x):
                             self.audio.play_ui_sfx("cancel")
                             self.ui.mode = "title"
@@ -1218,31 +1258,8 @@ class MissingBlueApp:
                             self.ui.sysdata_cursor = 1 - self.ui.sysdata_cursor
                             self.audio.play_ui_sfx("move")
                         elif k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_z):
-                            self.audio.play_ui_sfx("confirm")
-                            self.use_system_data = (self.ui.sysdata_cursor == 0)
-                            self.ui.mode = "name_entry"
-                            self.name_field = 0
-                            self.ui.name_editing = False
-
-                    elif self.ui.mode == "name_entry" and self._newgame_fade_t is None:
-                        if k in (pygame.K_ESCAPE, pygame.K_x):
-                            self.audio.play_ui_sfx("cancel")
-                            self.ui.name_editing = False
-                            self.ui.mode = "title"
-                        elif k in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_TAB):
-                            self.name_field = 1 - self.name_field
-                            self.ui.name_editing = True
-                            self.audio.play_ui_sfx("move")
-                        elif k in (pygame.K_i, pygame.K_e) and self.ips_ready and self.waiting_click and not self.active_choices:
-                            self._on_ips_action()
-                        elif k == pygame.K_BACKSPACE:
-                            self.ui.name_editing = True
-                            if self.name_field == 0 and self.player_surname:
-                                self.player_surname = self.player_surname[:-1]
-                            elif self.name_field == 1 and self.player_given:
-                                self.player_given = self.player_given[:-1]
-                        elif k in (pygame.K_RETURN, pygame.K_z):
                             self.audio.play_ui_sfx("start")
+                            self.use_system_data = (self.ui.sysdata_cursor == 0)
                             self._begin_new_game_fade()
 
                     elif self.ui.mode == "adv":
@@ -1608,14 +1625,8 @@ class MissingBlueApp:
                             self._finish_opening_movie()
                         elif self.ui.mode == "ending_movie":
                             self._finish_ending_movie()
-                        elif self.ui.mode == "title_intro":
-                            self.ui.mode = "title"
-                        elif self.ui.mode == "sysdata_prompt":
+                        elif self.ui.mode == "sysdata_prompt" and self._newgame_fade_t is None:
                             self.audio.play_ui_sfx("cancel")
-                            self.ui.mode = "title"
-                        elif self.ui.mode == "name_entry" and self._newgame_fade_t is None:
-                            self.audio.play_ui_sfx("cancel")
-                            self.ui.name_editing = False
                             self.ui.mode = "title"
                         elif self.ui.mode == "bonus":
                             if self.ui.bonus_submode == "cg" and self.ui.cg_viewing is not None:
@@ -1650,39 +1661,18 @@ class MissingBlueApp:
                             self._finish_opening_movie()
                         elif self.ui.mode == "ending_movie":
                             self._finish_ending_movie()
-                        elif self.ui.mode == "title_intro":
-                            self.ui.mode = "title"
                         elif self.ui.mode == "title":
                             for i, r in enumerate(title_rects):
                                 if r.collidepoint(event.pos):
                                     self._activate_title(i)
                                     break
-                        elif self.ui.mode == "sysdata_prompt":
+                        elif self.ui.mode == "sysdata_prompt" and self._newgame_fade_t is None:
                             for i, r in enumerate(sysdata_rects):
                                 if r.collidepoint(event.pos):
-                                    self.audio.play_ui_sfx("confirm")
-                                    self.use_system_data = (i == 0)
-                                    self.ui.mode = "name_entry"
-                                    self.name_field = 0
-                                    self.ui.name_editing = False
-                                    break
-                        elif self.ui.mode == "name_entry" and self._newgame_fade_t is None:
-                            clicked_box = False
-                            for i, r in enumerate(name_rects):
-                                if r.collidepoint(event.pos):
-                                    self.name_field = i
-                                    self.ui.name_editing = True
-                                    self.audio.play_ui_sfx("move")
-                                    clicked_box = True
-                                    break
-                            if not clicked_box:
-                                if name_change_rect and name_change_rect.collidepoint(event.pos):
-                                    self.name_field = 0
-                                    self.ui.name_editing = True
-                                    self.audio.play_ui_sfx("move")
-                                elif name_start_rect and name_start_rect.collidepoint(event.pos):
                                     self.audio.play_ui_sfx("start")
+                                    self.use_system_data = (i == 0)
                                     self._begin_new_game_fade()
+                                    break
                         elif self.ui.mode == "adv":
                             if self.active_choices:
                                 for i, r in enumerate(choice_rects):
@@ -1891,22 +1881,6 @@ class MissingBlueApp:
                     title_assets=self.scene.get_title_assets(),
                     tick_ms=pygame.time.get_ticks(),
                 )
-                self.ui.draw_toast(self.screen, vp)
-                pygame.display.flip()
-                continue
-
-            if self.ui.mode == "name_entry":
-                name_rects, name_change_rect, name_start_rect = self.ui.draw_name_entry(
-                    self.screen,
-                    vp,
-                    self.scene.get_title_bg(),
-                    self.player_surname,
-                    self.player_given,
-                    self.name_field,
-                    mouse_pos,
-                    title_assets=self.scene.get_title_assets(),
-                    tick_ms=pygame.time.get_ticks(),
-                )
                 if self._newgame_fade_t is not None:
                     self._newgame_fade_t += dt
                     a = int(min(1.0, self._newgame_fade_t / 0.38) * 255)
@@ -2063,7 +2037,7 @@ class MissingBlueApp:
                     self._get_saves_cached(),
                     mouse_pos,
                     bg_surf=self.scene.get_title_bg(),
-                    thumb_fn=self.scene.get_bg_thumb,
+                    thumb_fn=lambda st: self.scene.get_save_thumb(st.bg_id, st.sprites, st.sprite_layers, st.grayscale),
                     title_assets=self.scene.get_title_assets(),
                 )
             elif self.ui.mode == "options":

@@ -75,6 +75,11 @@ class SaveState:
     ips_armed: bool = False
     in_ips_callback: bool = False
     callback_pc: Optional[int] = None
+    pending_clear: bool = True
+    pending_newline: bool = False
+    sprite_layers: Dict[int, int] = field(default_factory=dict)
+    tint_color: Optional[List[int]] = None
+    particle_mode: int = 0
 
 
 def capture_save(
@@ -88,6 +93,11 @@ def capture_save(
     textbox_mode: int = 1,
     grayscale: bool = False,
     water_fx: int = 0,
+    pending_clear: bool = True,
+    pending_newline: bool = False,
+    sprite_layers: Optional[Dict[int, int]] = None,
+    tint_color: Optional[Tuple[int, int, int, int]] = None,
+    particle_mode: int = 0,
 ) -> SaveState:
     return SaveState(
         slot=slot,
@@ -109,6 +119,11 @@ def capture_save(
         ips_armed=vm.ips_armed,
         in_ips_callback=vm.in_ips_callback,
         callback_pc=vm.callback_pc,
+        pending_clear=pending_clear,
+        pending_newline=pending_newline,
+        sprite_layers=dict(sprite_layers or {}),
+        tint_color=list(tint_color) if tint_color is not None else None,
+        particle_mode=particle_mode,
     )
 
 
@@ -124,6 +139,8 @@ def read_save(slot: int) -> Optional[SaveState]:
     try:
         d = json.loads(p.read_text("utf-8"))
         d["sprites"] = {int(k): int(v) for k, v in d.get("sprites", {}).items()}
+        if "sprite_layers" in d and isinstance(d["sprite_layers"], dict):
+            d["sprite_layers"] = {int(k): int(v) for k, v in d["sprite_layers"].items()}
         return SaveState(**d)
     except Exception:
         return None

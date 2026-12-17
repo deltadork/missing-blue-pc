@@ -1229,7 +1229,7 @@ class UIOverlay:
             th_h = rect.h - int(10 * sy)
             th_w = int(th_h * 4 / 3)
             th_rect = pygame.Rect(rect.right - th_w - int(8 * sx), rect.y + int(5 * sy), th_w, th_h)
-            thumb = thumb_fn(st.bg_id) if (st is not None and thumb_fn is not None) else None
+            thumb = thumb_fn(st) if (st is not None and thumb_fn is not None) else None
             if isinstance(thumb, pygame.Surface):
                 screen.blit(pygame.transform.smoothscale(thumb, (th_w, th_h)), th_rect.topleft)
                 pygame.draw.rect(screen, (220, 242, 255) if hov else (130, 185, 235), th_rect, 1)
