@@ -11,25 +11,25 @@ import pygame
 from PIL import Image
 
 # 16-entry RGBA lookup table for Missing Blue's 4bpp anti-aliased PS2 bitmap font (AQDATA[1], 26x26)
-# Values 0 = transparent, 1..4 = crisp dark outline, 5..15 = bright anti-aliased white glyph core
+# Values 0 = transparent, 1..4 = dark outline/shadow halo, 5..15 = anti-aliased white glyph core
 _PS2_FONT_LUT = np.array(
     [
         [0, 0, 0, 0],        # 0: transparent
-        [0, 0, 0, 70],       # 1: outer halo
-        [0, 0, 0, 145],      # 2: mid outline
+        [0, 0, 0, 80],       # 1: outer shadow/halo
+        [0, 0, 0, 155],      # 2: mid shadow
         [0, 0, 0, 215],      # 3: inner outline
-        [0, 0, 0, 248],      # 4: solid black outline
-        [52, 54, 58, 252],   # 5
-        [88, 90, 95, 255],   # 6
-        [124, 126, 130, 255],# 7
-        [156, 158, 162, 255],# 8
-        [182, 184, 188, 255],# 9
-        [204, 206, 210, 255],# 10
-        [222, 224, 228, 255],# 11
-        [235, 237, 240, 255],# 12
-        [244, 246, 249, 255],# 13
-        [250, 251, 254, 255],# 14
-        [254, 254, 255, 255],# 15: crisp white core
+        [0, 0, 0, 245],      # 4: solid black outline
+        [35, 35, 38, 250],   # 5
+        [64, 64, 68, 252],   # 6
+        [92, 92, 96, 255],   # 7
+        [118, 118, 122, 255],# 8
+        [142, 142, 146, 255],# 9
+        [164, 164, 168, 255],# 10
+        [182, 182, 186, 255],# 11
+        [198, 198, 202, 255],# 12
+        [212, 212, 216, 255],# 13
+        [224, 224, 228, 255],# 14
+        [238, 238, 242, 255],# 15: clean PS2 white core
     ],
     dtype=np.uint8,
 )
