@@ -620,6 +620,8 @@ class MissingBlueApp:
                 self.skip_toggle = False
                 self._prewarm_upcoming()
             elif k == "wait":
+                if self._is_skipping():
+                    continue
                 frames = int(p.get("frames", 0))
                 scale = 0.65 if (self.settings.fast_pacing and frames > 30) else 1.0
                 dur = (frames / 60.0) * scale
@@ -652,7 +654,7 @@ class MissingBlueApp:
                     self.stats.seen_bgs.append(bg_id)
                 self.scene.set_bg(
                     bg_id,
-                    instant=self.skip_toggle,
+                    instant=self._is_skipping(),
                     wipe_id=p.get("wipe_id", 0),
                     is_fx=True,
                 )
@@ -662,7 +664,7 @@ class MissingBlueApp:
                     self._preloaded_bg_id = None
                     if bg_id not in self.stats.seen_bgs:
                         self.stats.seen_bgs.append(bg_id)
-                    self.scene.set_bg(bg_id, instant=self.skip_toggle, wipe_id=self.vm.wipe_id, is_fx=False)
+                    self.scene.set_bg(bg_id, instant=self._is_skipping(), wipe_id=self.vm.wipe_id, is_fx=False)
                 continue
             elif k == "char_show":
                 # Character appearing in a normal scene clears monochrome flashback
@@ -673,19 +675,22 @@ class MissingBlueApp:
                     self.scene.show_char(
                         sp["slot"],
                         sp["char_id"],
-                        instant=self.skip_toggle,
+                        instant=self._is_skipping(),
                         speed=int(p.get("speed", 0)),
                         layer=int(sp.get("layer", 0)),
                     )
             elif k == "char_hide":
                 for sl in p["slots"]:
-                    self.scene.hide_char(sl, instant=self.skip_toggle, speed=int(p.get("speed", 0)))
+                    self.scene.hide_char(sl, instant=self._is_skipping(), speed=int(p.get("speed", 0)))
             elif k == "screen_fx":
                 fx_dur = self.scene.trigger_screen_fx(p["type"], p["param"], fast_pacing=self.settings.fast_pacing)
                 if p["type"] == 0x26 and p["param"] in (1, 2):
                     self.ui.textbox_visible = False
                     self.ui.textbox_anim = 0.0
-                if fx_dur > 0.0 and not self._is_skipping():
+                if self._is_skipping():
+                    self.scene.fade_alpha = self.scene.fade_target
+                    self.scene.orb_fx_timer = 0.0
+                elif fx_dur > 0.0:
                     self.wait_timer = fx_dur
                     self.wait_skippable = True
             elif k == "bgm_load":
@@ -1959,10 +1964,16 @@ class MissingBlueApp:
             if self.ui.mode == "adv":
                 self.stats.play_seconds += dt
                 if self.wait_timer > 0:
-                    self.wait_timer = max(0.0, self.wait_timer - dt)
-                    if self.wait_timer <= 0:
+                    if self._is_skipping():
+                        self.wait_timer = 0.0
                         self.scene.fade_alpha = self.scene.fade_target
+                        self.scene.orb_fx_timer = 0.0
                         self._advance_vm()
+                    else:
+                        self.wait_timer = max(0.0, self.wait_timer - dt)
+                        if self.wait_timer <= 0:
+                            self.scene.fade_alpha = self.scene.fade_target
+                            self._advance_vm()
 
                 if self.visible_chars < len(self.current_text):
                     if self._is_skipping() or self.settings.text_speed_cps == 0:
