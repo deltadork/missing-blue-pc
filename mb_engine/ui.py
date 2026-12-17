@@ -677,8 +677,8 @@ class UIOverlay:
 
         shown = text[:visible_chars]
         if use_ps2 and self.ps2_font is not None:
-            all_lines = self.ps2_font.wrap_lines(text, max_chars=23) if text else []
-            lines = self.ps2_font.wrap_lines(shown, max_chars=23) if shown else []
+            all_lines = self.ps2_font.wrap_lines(text, max_chars=21) if text else []
+            lines = self.ps2_font.wrap_lines(shown, max_chars=21) if shown else []
         else:
             all_lines = wrap_japanese_lines(text, font, max_text_w) if text else []
             lines = wrap_japanese_lines(shown, font, max_text_w) if shown else []
