@@ -84,18 +84,18 @@ class FlowchartData:
 
 
 def _rot_pipe_vec(v: Tuple[float, float, float], rot: Tuple[float, float, float]) -> Tuple[float, float, float]:
-    """Apply PS2 pipe Euler rotation Rx(r1) * Rz(r2) * Ry(r0) to a local arm vector."""
+    """Apply PS2 pipe Euler rotation Ry(r0) * Rx(r1) * Rz(r2) to a local arm vector."""
     x, y, z = v
     r0, r1, r2 = (math.radians(rot[0]), math.radians(rot[1]), math.radians(rot[2]))
-    # 1. Ry(r0)
-    c0, s0 = math.cos(r0), math.sin(r0)
-    x, z = x * c0 + z * s0, -x * s0 + z * c0
-    # 2. Rz(r2)
+    # 1. Rz(r2) first so vertical pipes with r2=±90 align to Y before Y/X turns
     c2, s2 = math.cos(r2), math.sin(r2)
     x, y = x * c2 - y * s2, x * s2 + y * c2
-    # 3. Rx(r1)
+    # 2. Rx(r1)
     c1, s1 = math.cos(r1), math.sin(r1)
     y, z = y * c1 - z * s1, y * s1 + z * c1
+    # 3. Ry(r0)
+    c0, s0 = math.cos(r0), math.sin(r0)
+    x, z = x * c0 + z * s0, -x * s0 + z * c0
     return (x, y, z)
 
 
