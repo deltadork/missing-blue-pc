@@ -25,6 +25,8 @@ class Settings:
     text_speed_cps: int = 60          # 0 = instant
     auto_delay_ms: int = 1200         # wait after voice finishes
     fast_pacing: bool = True          # shorten long PS2 waits/fades
+    skip_read_only: bool = True       # E auto-skip skips only read text (Ctrl always force-skips)
+    skip_stop_on_choice: bool = True  # stop auto-skip mode completely when a choice appears
     texthooker: bool = False          # copy each line to clipboard
     bgm_volume: float = 0.65
     voice_volume: float = 0.90

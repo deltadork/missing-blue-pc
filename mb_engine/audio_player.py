@@ -228,10 +228,9 @@ class AudioEngine:
         self._bgm_ch.play(snd)
 
     def preload_bgm(self, bgm_id: int) -> None:
-        """Warm the BGM cache in the background without interrupting current playback."""
+        """Warm the BGM RAM cache in the background without interrupting current playback."""
         track_id = bgm_id & 0x7F
-        wav_path = self._bgm_cache_dir / f"bgm_{track_id:02d}_v3.wav"
-        if track_id in self._bgm_cache or wav_path.is_file():
+        if track_id in self._bgm_cache:
             return
         threading.Thread(target=self._get_or_render_bgm, args=(track_id,), daemon=True).start()
 
@@ -249,8 +248,7 @@ class AudioEngine:
                 self._bgm_ch.set_volume(self.bgm_volume)
                 self._bgm_ch.play(snd, loops=-1, fade_ms=fade_ms)
 
-        wav_path = self._bgm_cache_dir / f"bgm_{track_id:02d}_v3.wav"
-        if track_id in self._bgm_cache or wav_path.is_file():
+        if track_id in self._bgm_cache:
             _load_and_play()
         else:
             threading.Thread(target=_load_and_play, daemon=True).start()

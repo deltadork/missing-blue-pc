@@ -44,11 +44,15 @@ class Ps2BitmapFont:
         self.glyph_bytes = (glyph_size * glyph_size) // 2
         self.num_glyphs = len(raw_data) // self.glyph_bytes
         self._cache: Dict[int, np.ndarray] = {}
-        self._line_cache: Dict[Tuple[str, int, int], pygame.Surface] = {}
+        self._glyph_bounds_cache: Dict[int, Tuple[int, int]] = {}
+        self._glyph_surf_cache: Dict[Tuple[int, int], pygame.Surface] = {}
+        self._line_cache: Dict[Tuple[str, int, int, bool], pygame.Surface] = {}
 
     def _char_to_index(self, ch: str) -> Optional[int]:
         if ch == " ":
             ch = "\u3000"
+        elif ch == "-":
+            ch = "\u2212"
         elif 0x21 <= ord(ch) <= 0x7E:
             ch = chr(ord(ch) + 0xFEE0)
         try:
@@ -103,37 +107,131 @@ class Ps2BitmapFont:
                 lines.append(cur)
         return lines
 
-    def render_line(self, text: str, target_px: int, advance_px: int = 26) -> pygame.Surface:
+    def get_glyph_surf(self, ch: str, target_px: int) -> Optional[pygame.Surface]:
+        idx = self._char_to_index(ch)
+        if idx is None:
+            return None
+        key = (idx, target_px)
+        cached = self._glyph_surf_cache.get(key)
+        if cached is not None:
+            return cached
+        rgba = self.get_glyph_rgba(ch)
+        if rgba is None:
+            return None
+        gs = self.glyph_size
+        if target_px != gs:
+            pil_img = Image.fromarray(rgba, mode="RGBA").resize((target_px, target_px), Image.Resampling.BICUBIC)
+            surf = pygame.image.frombuffer(pil_img.tobytes(), (target_px, target_px), "RGBA").convert_alpha()
+        else:
+            surf = pygame.image.frombuffer(rgba.tobytes(), (gs, gs), "RGBA").convert_alpha()
+        if len(self._glyph_surf_cache) > 4096:
+            # Drop oldest quarter without wiping active glyphs
+            for k in list(self._glyph_surf_cache.keys())[:1024]:
+                self._glyph_surf_cache.pop(k, None)
+        self._glyph_surf_cache[key] = surf
+        return surf
+
+    def _get_glyph_x_bounds(self, ch: str) -> Tuple[int, int]:
+        idx = self._char_to_index(ch)
+        if idx is None:
+            return (0, self.glyph_size)
+        cached = self._glyph_bounds_cache.get(idx)
+        if cached is not None:
+            return cached
+        rgba = self.get_glyph_rgba(ch)
+        if rgba is None:
+            return (0, self.glyph_size)
+        cols = np.flatnonzero((rgba[:, :, 3] > 24).any(axis=0))
+        if len(cols) == 0:
+            res = (0, max(1, int(self.glyph_size * 0.45)))
+        else:
+            res = (int(cols[0]), int(cols[-1]) + 1)
+        self._glyph_bounds_cache[idx] = res
+        return res
+
+    def _layout_proportional(self, text: str, target_px: int, advance_px: int) -> Tuple[int, int, List[Tuple[str, int, int, int]]]:
+        """Return (out_w, out_h, [(ch, dst_x, crop_x0_scaled, crop_w_scaled), ...]) using real glyph ink bounds."""
+        gs = self.glyph_size
+        scale = target_px / float(gs)
+        cur_x = 0.0
+        items: List[Tuple[str, int, int, int]] = []
+        for ch in text:
+            if ch == " ":
+                cur_x += advance_px * 0.42
+                continue
+            if 0x21 <= ord(ch) <= 0x7E:
+                gx0, gx1 = self._get_glyph_x_bounds(ch)
+                gw = max(4, gx1 - gx0)
+                sx0 = max(0, int(round(gx0 * scale)))
+                sw = max(1, min(target_px - sx0, int(round(gw * scale))))
+                dx = int(round(cur_x * scale))
+                items.append((ch, dx, sx0, sw))
+                # Outline is ~1.5px around white core, so gw - 1.0 gives tight kerning without eating strokes
+                cur_x += max(5.0, gw - 1.0)
+            else:
+                dx = int(round(cur_x * scale))
+                items.append((ch, dx, 0, target_px))
+                cur_x += float(advance_px)
+        last_end = max([dx + sw for _ch, dx, _sx0, sw in items], default=0)
+        out_w = max(1, int(round(cur_x * scale)), last_end)
+        out_h = max(1, int(round((gs + 2) * scale)))
+        return out_w, out_h, items
+
+    def measure_line_width(
+        self,
+        text: str,
+        target_px: int,
+        advance_px: int = 26,
+        proportional_ascii: bool = False,
+    ) -> int:
+        if not text:
+            return 0
+        if proportional_ascii:
+            out_w, _, _ = self._layout_proportional(text, target_px, advance_px)
+            return out_w
+        gs = self.glyph_size
+        scale = target_px / float(gs)
+        return max(1, int(round(max(gs, (len(text) - 1) * advance_px + gs) * scale)))
+
+    def render_line(
+        self,
+        text: str,
+        target_px: int,
+        advance_px: int = 26,
+        proportional_ascii: bool = False,
+    ) -> pygame.Surface:
         if not text:
             return pygame.Surface((1, max(1, target_px)), pygame.SRCALPHA)
-        key = (text, target_px, advance_px)
+        key = (text, target_px, advance_px, proportional_ascii)
         cached = self._line_cache.get(key)
         if cached is not None:
             return cached
         gs = self.glyph_size
-        raw_w = max(gs, (len(text) - 1) * advance_px + gs)
-        raw_h = gs + 2
-        strip = np.zeros((raw_h, raw_w, 4), dtype=np.uint8)
-        x = 0
-        for ch in text:
-            g_rgba = self.get_glyph_rgba(ch)
-            if g_rgba is not None:
-                # Composite cleanly without redundant vertical shadow smear so dense kanji gaps stay open
-                dst = strip[0:gs, x : x + gs]
-                a = g_rgba[:, :, 3:4].astype(np.uint16)
-                inv = 255 - a
-                dst[:, :, :3] = ((g_rgba[:, :, :3].astype(np.uint16) * a + dst[:, :, :3].astype(np.uint16) * inv) // 255).astype(np.uint8)
-                dst[:, :, 3:4] = np.minimum(255, a + ((dst[:, :, 3:4].astype(np.uint16) * inv) // 255)).astype(np.uint8)
-            x += advance_px
         scale = target_px / float(gs)
-        out_w = max(1, int(round(raw_w * scale)))
-        out_h = max(1, int(round(raw_h * scale)))
-        pil_img = Image.fromarray(strip, mode="RGBA")
-        if out_w != raw_w or out_h != raw_h:
-            pil_img = pil_img.resize((out_w, out_h), Image.Resampling.BICUBIC)
-        surf = pygame.image.frombuffer(pil_img.tobytes(), (out_w, out_h), "RGBA").convert_alpha()
-        if len(self._line_cache) > 128:
-            self._line_cache.clear()
+        if proportional_ascii:
+            out_w, out_h, items = self._layout_proportional(text, target_px, advance_px)
+            surf = pygame.Surface((out_w, out_h), pygame.SRCALPHA)
+            for ch, dx, sx0, sw in items:
+                g_surf = self.get_glyph_surf(ch, target_px)
+                if g_surf is not None:
+                    gh = g_surf.get_height()
+                    cw = min(sw, max(0, g_surf.get_width() - sx0))
+                    if cw > 0:
+                        surf.blit(g_surf, (dx, 0), area=pygame.Rect(sx0, 0, cw, gh))
+        else:
+            raw_w = max(gs, (len(text) - 1) * advance_px + gs)
+            raw_h = gs + 2
+            out_w = max(1, int(round(raw_w * scale)))
+            out_h = max(1, int(round(raw_h * scale)))
+            surf = pygame.Surface((out_w, out_h), pygame.SRCALPHA)
+            step = advance_px * scale
+            for i, ch in enumerate(text):
+                g_surf = self.get_glyph_surf(ch, target_px)
+                if g_surf is not None:
+                    surf.blit(g_surf, (int(round(i * step)), 0))
+        if len(self._line_cache) > 256:
+            for k in list(self._line_cache.keys())[:64]:
+                self._line_cache.pop(k, None)
         self._line_cache[key] = surf
         return surf
 

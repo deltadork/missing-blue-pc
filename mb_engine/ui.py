@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime
 import math
+import os
+import random
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -29,6 +31,13 @@ class UIOverlay:
         sys_fonts = discover_japanese_fonts()
         self.fonts = ([("PS2 Original", "__ps2_aqdata1__")] if ps2_font is not None else []) + sys_fonts
         self._font_cache: dict[Tuple[int, bool], pygame.font.Font] = {}
+        self._serif_font_cache: dict[Tuple[int, bool], pygame.font.Font] = {}
+        self._og_frame_cache: Dict[Tuple[int, int], pygame.Surface] = {}
+        self._scaled_cache: Dict[Tuple[int, int, int, int], pygame.Surface] = {}
+        self._alpha_rect_cache: Dict[Tuple[int, int, Tuple[int, int, int, int]], pygame.Surface] = {}
+        self._backdrop_cache: Dict[Tuple[int, int, int, int], pygame.Surface] = {}
+        self._bubble_cache: Dict[Tuple[int, int], pygame.Surface] = {}
+        self._tinted_text_cache: Dict[Tuple[str, int, Tuple[int, int, int], int], pygame.Surface] = {}
         self._grad_box_cache: Dict[Tuple[int, int, int], pygame.Surface] = {}
         self.hidden: bool = False
         self.textbox_visible: bool = False
@@ -46,6 +55,9 @@ class UIOverlay:
         self.opt_cursor: int = 0
         self.opt_idle_t: float = 0.0
         self.opt_open_t: float = 1.0
+        self.opt_minus_rects: List[pygame.Rect] = []
+        self.opt_plus_rects: List[pygame.Rect] = []
+        self.opt_bar_rects: Dict[int, pygame.Rect] = {}
         self.save_cursor: int = 0
         self.save_scroll: int = 0
         self.save_page_rects: List[Tuple[pygame.Rect, int]] = []
@@ -57,6 +69,15 @@ class UIOverlay:
         self.save_confirm_no_rect: Optional[pygame.Rect] = None
         self.bonus_cursor: int = 0
         self.bonus_idle_t: float = 0.0
+        self.bonus_open_t: float = 1.0
+        self._title_rip_base: Optional[Tuple[int, np.ndarray, pygame.Surface]] = None
+        self._title_rip_grid: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._rip_w: int = 160
+        self._rip_h: int = 112
+        self._rip_cur: np.ndarray = np.zeros((112, 160), dtype=np.float32)
+        self._rip_prev: np.ndarray = np.zeros((112, 160), dtype=np.float32)
+        self._rip_accum: float = 0.0
+        self._rip_drop_timer: float = 0.85
         self.bonus_submode: str = "hub"  # hub | cg | bgm | se | voice | movie
         self.cg_tab: int = 0
         self.cg_tab_rects: List[Tuple[pygame.Rect, int]] = []
@@ -96,6 +117,146 @@ class UIOverlay:
 
     def reload_fonts(self) -> None:
         self._font_cache.clear()
+        self._serif_font_cache.clear()
+
+    def get_serif_font(self, size_px: int, bold: bool = True) -> pygame.font.Font:
+        key = (size_px, bold)
+        if key in self._serif_font_cache:
+            return self._serif_font_cache[key]
+        candidates = (
+            [r"C:\Windows\Fonts\timesbd.ttf", r"C:\Windows\Fonts\georgiab.ttf", r"C:\Windows\Fonts\times.ttf"]
+            if bold
+            else [r"C:\Windows\Fonts\times.ttf", r"C:\Windows\Fonts\georgia.ttf"]
+        )
+        font: Optional[pygame.font.Font] = None
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    font = pygame.font.Font(path, size_px)
+                    break
+                except Exception:
+                    pass
+        if font is None:
+            font = pygame.font.SysFont("timesnewroman,georgia", size_px, bold=bold)
+        self._serif_font_cache[key] = font
+        return font
+
+    def _blit_alpha_rect(self, screen: pygame.Surface, rect: pygame.Rect, rgba: Tuple[int, int, int, int]) -> None:
+        w, h = max(1, rect.w), max(1, rect.h)
+        key = (w, h, rgba)
+        s = self._alpha_rect_cache.get(key)
+        if s is None:
+            s = pygame.Surface((w, h), pygame.SRCALPHA)
+            s.fill(rgba)
+            if len(self._alpha_rect_cache) > 96:
+                for k in list(self._alpha_rect_cache.keys())[:24]:
+                    self._alpha_rect_cache.pop(k, None)
+            self._alpha_rect_cache[key] = s
+        screen.blit(s, rect.topleft)
+
+    def _get_scaled(self, surf: pygame.Surface, size: Tuple[int, int], alpha: int = 255) -> pygame.Surface:
+        w, h = max(1, size[0]), max(1, size[1])
+        key = (id(surf), w, h, alpha)
+        cached = self._scaled_cache.get(key)
+        if cached is not None:
+            return cached
+        out = surf.copy() if surf.get_size() == (w, h) else pygame.transform.smoothscale(surf, (w, h))
+        if alpha < 255:
+            out.set_alpha(alpha)
+        if len(self._scaled_cache) > 160:
+            for k in list(self._scaled_cache.keys())[:40]:
+                self._scaled_cache.pop(k, None)
+        self._scaled_cache[key] = out
+        return out
+
+    def render_ui_text(
+        self,
+        text: str,
+        target_px: int,
+        color: Tuple[int, int, int] = (255, 255, 255),
+        fallback_font: Optional[pygame.font.Font] = None,
+        outline_color: Tuple[int, int, int] = (12, 16, 36),
+        outline_px: int = 1,
+        advance_px: int = 24,
+    ) -> pygame.Surface:
+        if not text:
+            return pygame.Surface((1, max(1, target_px)), pygame.SRCALPHA)
+        if self._is_ps2_font_active() and self.ps2_font is not None:
+            if color != (255, 255, 255):
+                tkey = (text, target_px, color, advance_px)
+                tcached = self._tinted_text_cache.get(tkey)
+                if tcached is not None:
+                    return tcached
+                surf = self.ps2_font.render_line(text, target_px, advance_px=advance_px, proportional_ascii=True).copy()
+                surf.fill((*color, 255), special_flags=pygame.BLEND_RGBA_MULT)
+                if len(self._tinted_text_cache) > 256:
+                    for k in list(self._tinted_text_cache.keys())[:64]:
+                        self._tinted_text_cache.pop(k, None)
+                self._tinted_text_cache[tkey] = surf
+                return surf
+            return self.ps2_font.render_line(text, target_px, advance_px=advance_px, proportional_ascii=True)
+        font = fallback_font or self.get_font(target_px)
+        return render_outlined_text(font, text, color=color, outline_color=outline_color, outline_px=outline_px)
+
+    def _get_og_cyan_frame(self, w: int, h: int, assets: Dict[str, object]) -> Optional[pygame.Surface]:
+        fl = assets.get("cfg_frame_l")
+        fm = assets.get("cfg_frame_m")
+        fr = assets.get("cfg_frame_r")
+        if not (isinstance(fl, pygame.Surface) and isinstance(fm, pygame.Surface) and isinstance(fr, pygame.Surface)):
+            return None
+        key = (w, h)
+        cached = self._og_frame_cache.get(key)
+        if cached is not None:
+            return cached
+        bw = max(5, int(round(8 * h / 24.0)))
+        mw = max(1, w - bw * 2)
+        frame = pygame.Surface((w, h), pygame.SRCALPHA)
+        frame.blit(pygame.transform.smoothscale(fl, (bw, h)), (0, 0))
+        frame.blit(pygame.transform.smoothscale(fm, (mw, h)), (bw, 0))
+        frame.blit(pygame.transform.smoothscale(fr, (bw, h)), (w - bw, 0))
+        if len(self._og_frame_cache) > 64:
+            for k in list(self._og_frame_cache.keys())[:16]:
+                self._og_frame_cache.pop(k, None)
+        self._og_frame_cache[key] = frame
+        return frame
+
+    def _draw_og_config_box(
+        self,
+        screen: pygame.Surface,
+        rect: pygame.Rect,
+        active: bool,
+        assets: Dict[str, object],
+        open_p: float = 1.0,
+        bar_ratio: Optional[float] = None,
+        border_active: bool = False,
+    ) -> None:
+        iw = max(1, rect.w - 4)
+        ih = max(1, rect.h - 4)
+        inner = pygame.Rect(rect.x + 2, rect.y + 2, iw, ih)
+        if active:
+            self._blit_alpha_rect(screen, inner, (182, 26, 32, int(230 * open_p)))
+            self._blit_alpha_rect(screen, pygame.Rect(inner.x, inner.y, iw, max(1, ih // 4)), (224, 62, 68, int(110 * open_p)))
+        else:
+            self._blit_alpha_rect(screen, inner, (32, 72, 138, int(145 * open_p)))
+        if bar_ratio is not None:
+            fw = int(iw * max(0.0, min(1.0, bar_ratio)))
+            if fw > 0:
+                bar_col = (92, 188, 255, int((200 if (active or border_active) else 145) * open_p))
+                self._blit_alpha_rect(screen, pygame.Rect(inner.x, inner.y, fw, ih), bar_col)
+        frame = self._get_og_cyan_frame(rect.w, rect.h, assets)
+        if frame is not None:
+            if open_p >= 0.99 and not (border_active and not active):
+                screen.blit(frame, rect.topleft)
+            else:
+                f_draw = frame.copy()
+                if border_active and not active:
+                    f_draw.fill((255, 224, 210, 255), special_flags=pygame.BLEND_RGBA_MULT)
+                if open_p < 0.99:
+                    f_draw.set_alpha(int(255 * open_p))
+                screen.blit(f_draw, rect.topleft)
+        else:
+            bd = (255, 232, 235) if (active or border_active) else (180, 228, 255)
+            pygame.draw.rect(screen, bd, rect, 1)
 
     def notify(self, msg: str, seconds: float = 1.8) -> None:
         self.status_msg = msg
@@ -114,17 +275,26 @@ class UIOverlay:
         if tick_ms <= 0:
             return
         t = tick_ms / 1000.0
-        layer = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
+        scale_h = vp.h / 448.0
         for i in range(14):
             seed = i * 1.6180339
             speed = 18.0 + (i % 5) * 6.0
-            bx = int(((math.sin(seed * 7.3) * 0.5 + 0.5) * 0.92 + 0.04) * vp.w + math.sin(t * 0.9 + seed) * 8)
-            by = int(vp.h - ((t * speed + i * 47.0) % (vp.h + 60)) + 30)
-            rad = max(3, int((4 + (i % 4) * 3) * (vp.h / 448.0)))
+            bx = vp.x + int(((math.sin(seed * 7.3) * 0.5 + 0.5) * 0.92 + 0.04) * vp.w + math.sin(t * 0.9 + seed) * 8)
+            by = vp.y + int(vp.h - ((t * speed + i * 47.0) % (vp.h + 60)) + 30)
+            rad = max(3, int((4 + (i % 4) * 3) * scale_h))
+            if by + rad < vp.top or by - rad > vp.bottom:
+                continue
             alpha = 32 + (i % 3) * 14
-            pygame.draw.circle(layer, (210, 242, 255, alpha), (bx, by), rad, width=1)
-            pygame.draw.circle(layer, (235, 250, 255, alpha // 2), (bx - rad // 3, by - rad // 3), max(1, rad // 4))
-        screen.blit(layer, vp.topleft)
+            bkey = (rad, alpha)
+            bs = self._bubble_cache.get(bkey)
+            if bs is None:
+                sz = rad * 2 + 2
+                bs = pygame.Surface((sz, sz), pygame.SRCALPHA)
+                c = rad + 1
+                pygame.draw.circle(bs, (210, 242, 255, alpha), (c, c), rad, width=1)
+                pygame.draw.circle(bs, (235, 250, 255, alpha // 2), (c - rad // 3, c - rad // 3), max(1, rad // 4))
+                self._bubble_cache[bkey] = bs
+            screen.blit(bs, (bx - rad - 1, by - rad - 1))
 
     def _draw_water_backdrop(
         self,
@@ -136,14 +306,22 @@ class UIOverlay:
     ) -> None:
         screen.fill((0, 0, 0))
         if bg_surf is not None:
-            scaled = pygame.transform.smoothscale(bg_surf, (vp.w, vp.h))
-            screen.blit(scaled, vp.topleft)
+            key = (id(bg_surf), vp.w, vp.h, alpha_dim)
+            baked = self._backdrop_cache.get(key)
+            if baked is None:
+                baked = pygame.transform.smoothscale(bg_surf, (vp.w, vp.h)).convert()
+                if alpha_dim > 0:
+                    wash = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
+                    wash.fill((18, 42, 92, alpha_dim))
+                    baked.blit(wash, (0, 0))
+                if len(self._backdrop_cache) > 8:
+                    self._backdrop_cache.clear()
+                self._backdrop_cache[key] = baked
+            screen.blit(baked, vp.topleft)
         else:
             pygame.draw.rect(screen, (28, 68, 128), vp)
-        if alpha_dim > 0:
-            wash = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
-            wash.fill((18, 42, 92, alpha_dim))
-            screen.blit(wash, vp.topleft)
+            if alpha_dim > 0:
+                self._blit_alpha_rect(screen, vp, (18, 42, 92, alpha_dim))
         self._draw_water_bubbles(screen, vp, tick_ms if tick_ms > 0 else pygame.time.get_ticks())
 
     def _draw_water_scene_backdrop(
@@ -205,15 +383,30 @@ class UIOverlay:
             pygame.draw.polygon(screen, (240, 250, 255), pts)
 
     def _draw_ps2_help_box(self, screen: pygame.Surface, rect: pygame.Rect, font: pygame.font.Font, text: str) -> None:
-        # Solid periwinkle-blue help box with black drop shadow (matching Config/Bonus)
-        pygame.draw.rect(screen, (10, 12, 24), rect.move(3, 3))
-        pygame.draw.rect(screen, (118, 128, 248), rect)
-        pygame.draw.rect(screen, (18, 22, 48), rect, width=1)
-        hl = wrap_japanese_lines(text, font, rect.w - 20)
+        # Solid periwinkle-lavender help box with hard black drop shadow and no dark outer border
+        pygame.draw.rect(screen, (8, 10, 22), rect.move(4, 4))
+        pygame.draw.rect(screen, (130, 138, 248), rect)
+        use_ps2 = self._is_ps2_font_active() and self.ps2_font is not None
+        ps2_px = max(13, int(round(font.get_height() * 0.96)))
+        if use_ps2 and self.ps2_font is not None:
+            max_chars = max(10, int((rect.w - 20) / max(1.0, ps2_px * 0.95)))
+            hl = self.ps2_font.wrap_lines(text, max_chars=max_chars)
+            line_step = max(ps2_px + 4, int(ps2_px * 1.28))
+        else:
+            hl = wrap_japanese_lines(text, font, rect.w - 20)
+            line_step = int(font.get_height() * 1.32)
         hy = rect.y + 12
         for line in hl:
-            screen.blit(render_outlined_text(font, line, color=(255, 255, 255), outline_color=(12, 16, 36), outline_px=1), (rect.x + 10, hy))
-            hy += int(font.get_height() * 1.32)
+            ts = self.render_ui_text(
+                line,
+                ps2_px,
+                color=(255, 255, 255),
+                fallback_font=font,
+                outline_color=(12, 16, 36),
+                outline_px=1,
+            )
+            screen.blit(ts, (rect.x + 10, hy))
+            hy += line_step
 
     def _draw_inline_action_btn(
         self,
@@ -467,6 +660,113 @@ class UIOverlay:
             ih = max(1, int(iw * ill_s.get_height() / ill_s.get_width()))
             screen.blit(pygame.transform.smoothscale(ill_s, (iw, ih)), (vp.x + int(vp.w * 0.54), vp.y + int(vp.h * 0.80)))
 
+    def spawn_title_ripple(
+        self,
+        norm_x: Optional[float] = None,
+        norm_y: Optional[float] = None,
+        strength: float = 11.0,
+        radius: float = 2.0,
+    ) -> None:
+        """Drop a circular impulse into the 2D title water heightfield without clearing active ripples."""
+        rw, rh = self._rip_w, self._rip_h
+        if norm_x is None:
+            norm_x = random.uniform(0.22, 0.82)
+        if norm_y is None:
+            norm_y = random.uniform(0.28, 0.82)
+        cx = int(round(max(0.08, min(0.92, norm_x)) * (rw - 1)))
+        cy = int(round(max(0.08, min(0.92, norm_y)) * (rh - 1)))
+        r_i = int(math.ceil(radius * 2.2))
+        y0, y1 = max(1, cy - r_i), min(rh - 1, cy + r_i + 1)
+        x0, x1 = max(1, cx - r_i), min(rw - 1, cx + r_i + 1)
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        d2 = (xx - cx) ** 2 + (yy - cy) ** 2
+        self._rip_cur[y0:y1, x0:x1] += strength * np.exp(-d2 / (2.0 * radius * radius))
+
+    def update_title_water(self, dt: float) -> None:
+        """Step the 2D PS2 title pool wave simulation at fixed 30 Hz and spawn gentle ambient droplets."""
+        self._rip_drop_timer -= dt
+        if self._rip_drop_timer <= 0.0:
+            self.spawn_title_ripple(strength=random.uniform(7.5, 11.5), radius=random.uniform(1.7, 2.3))
+            self._rip_drop_timer = random.uniform(1.15, 2.30)
+
+        self._rip_accum += min(dt, 0.1)
+        step = 1.0 / 30.0
+        steps = 0
+        while self._rip_accum >= step and steps < 3:
+            self._rip_accum -= step
+            steps += 1
+            cur = self._rip_cur
+            prev = self._rip_prev
+            nxt = np.zeros_like(cur)
+            nxt[1:-1, 1:-1] = (
+                cur[:-2, 1:-1] + cur[2:, 1:-1] + cur[1:-1, :-2] + cur[1:-1, 2:]
+            ) * 0.5 - prev[1:-1, 1:-1]
+            nxt *= 0.954
+            self._rip_prev = cur
+            self._rip_cur = nxt
+
+    def _render_title_water_ripple(
+        self,
+        screen: pygame.Surface,
+        vp: pygame.Rect,
+        title_bg: pygame.Surface,
+        logo_src: Optional[pygame.Surface],
+    ) -> None:
+        """Render full-res 640x448 OG title water BG + crisp submerged logo, warping only active ripple regions."""
+        fw, fh = 640, 448
+        rw, rh = self._rip_w, self._rip_h  # 160x112 (exact 1/4 scale of 640x448)
+        key = id(title_bg) ^ (id(logo_src) if logo_src is not None else 0)
+        if self._title_rip_base is None or self._title_rip_base[0] != key:
+            base_s = pygame.transform.smoothscale(title_bg, (fw, fh)).convert()
+            if isinstance(logo_src, pygame.Surface):
+                lw = int(fw * 0.39)
+                lh = max(1, int(lw * logo_src.get_height() / max(1, logo_src.get_width())))
+                ls = pygame.transform.smoothscale(logo_src, (lw, lh)).convert_alpha()
+                ls.fill((192, 206, 238, 195), special_flags=pygame.BLEND_RGBA_MULT)
+                base_s.blit(ls, (fw - lw - int(fw * 0.042), fh - lh - int(fh * 0.045)))
+            arr = pygame.surfarray.array3d(base_s).transpose(1, 0, 2).copy()  # (448, 640, 3)
+            self._title_rip_base = (key, arr, base_s)
+
+        base_arr = self._title_rip_base[1]
+        base_surf = self._title_rip_base[2]
+        # Always draw full-res smoothscaled calm base first (zero pixelation on logo & caustics)
+        screen.blit(self._get_scaled(base_surf, (vp.w, vp.h)), vp.topleft)
+
+        cur = self._rip_cur
+        active = np.abs(cur) > 0.08
+        if not active.any():
+            return
+        ys = np.flatnonzero(active.any(axis=1))
+        xs = np.flatnonzero(active.any(axis=0))
+        ry0 = max(1, int(ys[0]) - 2)
+        ry1 = min(rh - 1, int(ys[-1]) + 3)
+        rx0 = max(1, int(xs[0]) - 2)
+        rx1 = min(rw - 1, int(xs[-1]) + 3)
+        if ry1 <= ry0 or rx1 <= rx0:
+            return
+
+        gx_s = cur[ry0:ry1, rx0 + 1 : rx1 + 1] - cur[ry0:ry1, rx0 - 1 : rx1 - 1]
+        gy_s = cur[ry0 + 1 : ry1 + 1, rx0:rx1] - cur[ry0 - 1 : ry1 - 1, rx0:rx1]
+        gx = np.repeat(np.repeat(gx_s, 4, axis=0), 4, axis=1)
+        gy = np.repeat(np.repeat(gy_s, 4, axis=0), 4, axis=1)
+
+        fy0, fy1 = ry0 * 4, ry1 * 4
+        fx0, fx1 = rx0 * 4, rx1 * 4
+        yy, xx = np.mgrid[fy0:fy1, fx0:fx1]
+        sx_f = np.clip(xx + (gx * 2.2).astype(np.int32), 0, fw - 1)
+        sy_f = np.clip(yy + (gy * 2.2).astype(np.int32), 0, fh - 1)
+        out = base_arr[sy_f, sx_f].astype(np.int16)
+        shade = np.clip((gx + gy) * 2.4, -18.0, 18.0)[:, :, None].astype(np.int16)
+        out = np.clip(out + shade, 0, 255).astype(np.uint8)
+
+        ph, pw = fy1 - fy0, fx1 - fx0
+        patch = pygame.image.frombuffer(out.tobytes(), (pw, ph), "RGB")
+        dst_x = vp.x + int(round(fx0 * vp.w / float(fw)))
+        dst_y = vp.y + int(round(fy0 * vp.h / float(fh)))
+        dst_w = max(1, int(round(fx1 * vp.w / float(fw))) - int(round(fx0 * vp.w / float(fw))))
+        dst_h = max(1, int(round(fy1 * vp.h / float(fh))) - int(round(fy0 * vp.h / float(fh))))
+        screen.blit(pygame.transform.scale(patch, (dst_w, dst_h)), (dst_x, dst_y))
+
     def draw_title(
         self,
         screen: pygame.Surface,
@@ -477,24 +777,27 @@ class UIOverlay:
         tick_ms: int,
         title_assets: Optional[Dict[str, object]] = None,
     ) -> List[pygame.Rect]:
-        """Render the Missing Blue main menu using the original PS2 water BG, sprites, cursor bar, and help box."""
+        """Render the Missing Blue main menu using the OG 2D heightfield water pool, submerged logo, sprites, and cursor bar."""
         screen.fill((0, 0, 0))
-        if title_bg is not None:
-            scaled = pygame.transform.smoothscale(title_bg, (vp.w, vp.h))
-            screen.blit(scaled, vp.topleft)
-        else:
-            pygame.draw.rect(screen, (28, 68, 128), vp)
-        self._draw_water_bubbles(screen, vp, tick_ms if tick_ms > 0 else pygame.time.get_ticks())
-
         assets = title_assets or {}
         sprite_keys = ["item_newgame", "item_loadgame", "item_config", "item_bonus"]
+        logo_src = assets.get("logo_small") or assets.get("logo")
 
-        sx = vp.w / 640.0
+        if title_bg is not None:
+            self._render_title_water_ripple(
+                screen,
+                vp,
+                title_bg,
+                logo_src if isinstance(logo_src, pygame.Surface) else None,
+            )
+        else:
+            pygame.draw.rect(screen, (28, 52, 98), vp)
+
         btn_w = int(vp.w * 0.44)
         btn_h = int(vp.h * 0.11)
-        start_x = vp.x + int(vp.w * 0.048)
-        start_y = vp.y + int(vp.h * 0.055)
-        gap = int(vp.h * 0.012)
+        start_x = vp.x + int(vp.w * 0.042)
+        start_y = vp.y + int(vp.h * 0.032)
+        gap = int(vp.h * 0.010)
 
         rects: List[pygame.Rect] = []
         cursor_bar = assets.get("cursor_bar")
@@ -503,29 +806,23 @@ class UIOverlay:
         for i, label in enumerate(items):
             r = pygame.Rect(start_x, start_y + i * (btn_h + gap), btn_w, btn_h)
             rects.append(r)
-            hov = r.collidepoint(mouse_pos) or i == self.title_cursor
+            hov = i == self.title_cursor
 
             if hov:
                 if isinstance(cursor_bar, pygame.Surface):
                     cw = int(vp.w * 0.38)
-                    ch = max(1, int(cw * cursor_bar.get_height() / cursor_bar.get_width()))
-                    cb_s = pygame.transform.smoothscale(cursor_bar, (cw, ch))
-                    screen.blit(cb_s, (r.x, r.centery - ch // 2))
+                    ch = max(1, int(cw * cursor_bar.get_height() / max(1, cursor_bar.get_width())))
+                    screen.blit(self._get_scaled(cursor_bar, (cw, ch)), (r.x, r.centery - ch // 2))
                 else:
-                    bar = pygame.Surface((r.w, r.h), pygame.SRCALPHA)
-                    for x in range(r.w):
-                        a = int((1.0 - x / r.w) * 210)
-                        pygame.draw.line(bar, (225, 244, 255, a), (x, 0), (x, r.h))
-                    screen.blit(bar, r.topleft)
+                    self._blit_alpha_rect(screen, r, (225, 244, 255, 165))
 
             sp_key = sprite_keys[i] if i < len(sprite_keys) else None
             sp_surf = assets.get(sp_key) if sp_key else None
-            tx = r.x + int(vp.w * 0.105)
+            tx = r.x + int(vp.w * 0.102)
             if isinstance(sp_surf, pygame.Surface):
                 sh = int(btn_h * 0.86)
-                sw = max(1, int(sh * sp_surf.get_width() / sp_surf.get_height()))
-                ss = pygame.transform.smoothscale(sp_surf, (sw, sh))
-                screen.blit(ss, (tx, r.centery - sh // 2))
+                sw = max(1, int(sh * sp_surf.get_width() / max(1, sp_surf.get_height())))
+                screen.blit(self._get_scaled(sp_surf, (sw, sh)), (tx, r.centery - sh // 2))
             else:
                 txt_surf = render_outlined_text(
                     item_font, label,
@@ -533,37 +830,6 @@ class UIOverlay:
                     outline_color=(24, 88, 165), outline_px=2,
                 )
                 screen.blit(txt_surf, (tx, r.centery - txt_surf.get_height() // 2))
-
-            if hov:
-                orb_cx = r.x + int(vp.w * 0.048)
-                orb_cy = r.centery
-                rip_dur = 0.70
-                if self.title_ripple_t < rip_dur:
-                    p = self.title_ripple_t / rip_dur
-                    for delay in (0.0, 0.20):
-                        rp = (p - delay) / (1.0 - delay) if p > delay else -1.0
-                        if 0.0 <= rp <= 1.0:
-                            rep = 1.0 - (1.0 - rp) ** 2
-                            rad = max(2, int((14 + 42 * rep) * sx))
-                            ra = int(215 * (1.0 - rp))
-                            rs = pygame.Surface((rad * 2 + 4, rad * 2 + 4), pygame.SRCALPHA)
-                            pygame.draw.circle(rs, (230, 248, 255, ra), (rad + 2, rad + 2), rad, max(1, int(1.6 * sx)))
-                            screen.blit(rs, (orb_cx - rad - 2, orb_cy - rad - 2))
-                amb_p = ((tick_ms or pygame.time.get_ticks()) % 1900) / 1900.0
-                amb_rad = max(2, int((16 + 22 * amb_p) * sx))
-                amb_a = int(95 * (1.0 - amb_p))
-                ars = pygame.Surface((amb_rad * 2 + 4, amb_rad * 2 + 4), pygame.SRCALPHA)
-                pygame.draw.circle(ars, (215, 242, 255, amb_a), (amb_rad + 2, amb_rad + 2), amb_rad, 1)
-                screen.blit(ars, (orb_cx - amb_rad - 2, orb_cy - amb_rad - 2))
-
-        # Bottom-right official MissingBlue logo with generous margin (no edge clipping)
-        logo_src = assets.get("logo_small") or assets.get("logo")
-        if isinstance(logo_src, pygame.Surface):
-            lw = int(vp.w * 0.40)
-            lh = max(1, int(lw * logo_src.get_height() / logo_src.get_width()))
-            logo_s = pygame.transform.smoothscale(logo_src, (lw, lh))
-            logo_s.set_alpha(225)
-            screen.blit(logo_s, (vp.right - lw - int(vp.w * 0.05), vp.bottom - lh - int(vp.h * 0.035)))
 
         return rects
 
@@ -585,19 +851,23 @@ class UIOverlay:
             return self._grad_box_cache[key]
         if len(self._grad_box_cache) > 12:
             self._grad_box_cache.clear()
-        yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
-        xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+        # Build smooth gradient at compact internal resolution (<=320x128) then smoothscale once
+        gw = min(w, 320)
+        gh = min(h, 128)
+        gch = max(4, int(round(ch * (gh / float(max(1, h))))))
+        yy = np.linspace(-1.0, 1.0, gh, dtype=np.float32)[:, None]
+        xx = np.linspace(-1.0, 1.0, gw, dtype=np.float32)[None, :]
         # PS2 box: cloudy smoky-grey interior (~RGB 58, alpha 146) with darker charcoal perimeter/edges (~RGB 24, alpha 182)
         edge = np.clip(np.maximum(np.abs(xx) ** 4.0, np.abs(yy) ** 3.2), 0.0, 1.0)
         alpha = np.clip(144.0 + 40.0 * edge, 0, 255).astype(np.uint8)
         rgb_v = np.clip(60.0 - 34.0 * edge, 0, 255).astype(np.uint8)
-        arr = np.zeros((h, w, 4), dtype=np.uint8)
+        arr = np.zeros((gh, gw, 4), dtype=np.uint8)
         arr[:, :, 0] = rgb_v
         arr[:, :, 1] = rgb_v
         arr[:, :, 2] = np.clip(rgb_v.astype(np.int16) + 2, 0, 255).astype(np.uint8)
         arr[:, :, 3] = alpha
-        mask = pygame.Surface((w, h), pygame.SRCALPHA)
-        pygame.draw.polygon(mask, (255, 255, 255, 255), self._chamfer_poly(2, 2, w - 2, h - 2, ch))
+        mask = pygame.Surface((gw, gh), pygame.SRCALPHA)
+        pygame.draw.polygon(mask, (255, 255, 255, 255), self._chamfer_poly(2, 2, gw - 2, gh - 2, gch))
         # Soft 1-2px PS2 bilinear edge falloff on outer perimeter
         m_alpha = pygame.surfarray.pixels_alpha(mask).astype(np.float32)
         for _ in range(2):
@@ -608,7 +878,9 @@ class UIOverlay:
                 + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
             ) / 9.0
         arr[:, :, 3] = np.clip(arr[:, :, 3].astype(np.float32) * (m_alpha.T / 255.0), 0, 255).astype(np.uint8)
-        grad = pygame.image.frombuffer(arr.tobytes(), (w, h), "RGBA").convert_alpha()
+        grad = pygame.image.frombuffer(arr.tobytes(), (gw, gh), "RGBA").convert_alpha()
+        if gw != w or gh != h:
+            grad = pygame.transform.smoothscale(grad, (w, h))
         self._grad_box_cache[key] = grad
         return grad
 
@@ -620,29 +892,32 @@ class UIOverlay:
         ch = max(10, int(rect.h * 0.085))
         cx = rect.w // 2
 
-        def _blit_poly(frac: float, color: Tuple[int, int, int, int]) -> None:
-            if color[3] <= 2:
-                return
-            lw = max(ch * 2 + 4, int(rect.w * frac))
-            lx0 = cx - lw // 2
-            lx1 = lx0 + lw
-            pts = self._chamfer_poly(lx0, 0, lx1, rect.h, ch)
-            layer = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
-            pygame.draw.polygon(layer, color, pts)
-            screen.blit(layer, rect.topleft)
-
         ease = 1.0 - (1.0 - a) ** 2
         if a >= 0.995:
             screen.blit(self._get_gradient_chamfer_surf(rect.w, rect.h, ch), rect.topleft)
         else:
             cur_w = max(ch * 2 + 4, int(rect.w * ease))
-            grad = pygame.transform.smoothscale(self._get_gradient_chamfer_surf(rect.w, rect.h, ch), (cur_w, rect.h))
+            grad = pygame.transform.scale(self._get_gradient_chamfer_surf(rect.w, rect.h, ch), (cur_w, rect.h))
             grad.set_alpha(int(255 * min(1.0, a * 1.35)))
             screen.blit(grad, (rect.x + cx - cur_w // 2, rect.y))
             fade_out = 1.0 - a
-            _blit_poly(min(1.0, ease * 1.18), (44, 46, 52, int(95 * fade_out)))
-            _blit_poly(max(0.14, ease * 0.72), (34, 36, 42, int(110 * fade_out)))
-            _blit_poly(max(0.08, ease * 0.42), (24, 26, 32, int(95 * fade_out)))
+            scratch = getattr(self, "_box_anim_scratch", None)
+            if scratch is None or scratch.get_size() != (rect.w, rect.h):
+                scratch = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+                self._box_anim_scratch = scratch
+            else:
+                scratch.fill((0, 0, 0, 0))
+            for frac, color in (
+                (min(1.0, ease * 1.18), (44, 46, 52, int(95 * fade_out))),
+                (max(0.14, ease * 0.72), (34, 36, 42, int(110 * fade_out))),
+                (max(0.08, ease * 0.42), (24, 26, 32, int(95 * fade_out))),
+            ):
+                if color[3] > 2:
+                    lw = max(ch * 2 + 4, int(rect.w * frac))
+                    lx0 = cx - lw // 2
+                    pts = self._chamfer_poly(lx0, 0, lx0 + lw, rect.h, ch)
+                    pygame.draw.polygon(scratch, color, pts)
+            screen.blit(scratch, rect.topleft)
 
     def draw_textbox(
         self,
@@ -727,13 +1002,11 @@ class UIOverlay:
                 last_line_end = (bx + pad_x + surf.get_width() + 10, y + surf.get_height() // 2 - 1)
             y += line_h
 
-        # Status pills (AUTO / SKIP / HOOK)
+        # Status pills (AUTO / HOOK)
         small = self.get_font(max(12, int(vp.h * 0.024)))
         pills = []
         if auto_mode:
             pills.append(("AUTO", (95, 235, 175)))
-        if skip_mode:
-            pills.append(("SKIP", (255, 200, 90)))
         if self.settings.texthooker:
             pills.append(("HOOK", (140, 210, 255)))
         px_x = bx + box_w - 16
@@ -806,6 +1079,58 @@ class UIOverlay:
                         [(last_line_end[0], last_line_end[1] - 5 + bob), (last_line_end[0] + 10, last_line_end[1] + bob), (last_line_end[0], last_line_end[1] + 5 + bob)],
                     )
 
+    def draw_skip_indicator(
+        self,
+        screen: pygame.Surface,
+        vp: pygame.Rect,
+        tick_ms: int,
+        is_force: bool = False,
+        read_only: bool = True,
+    ) -> None:
+        """Render a compact animated fast-forward badge in the top-right corner while skipping."""
+        sx = vp.w / 640.0
+        sy = vp.h / 448.0
+        font = self.get_font(max(11, int(vp.h * 0.024)), bold=True)
+        if is_force:
+            label = "FORCE SKIP"
+            accent = (255, 138, 92)
+            bg_col = (44, 16, 14, 198)
+        elif read_only:
+            label = "SKIP 既読"
+            accent = (255, 212, 96)
+            bg_col = (14, 24, 48, 198)
+        else:
+            label = "SKIP ALL"
+            accent = (120, 224, 255)
+            bg_col = (14, 24, 48, 198)
+
+        lbl_s = render_outlined_text(font, label, color=accent, outline_color=(8, 14, 28), outline_px=1)
+        icon_w = max(14, int(16 * sx))
+        pad_x = max(7, int(8 * sx))
+        gap = max(5, int(6 * sx))
+        pill_w = pad_x * 2 + icon_w + gap + lbl_s.get_width()
+        pill_h = max(20, int(23 * sy))
+        px = vp.right - pill_w - max(10, int(12 * sx))
+        py = vp.top + max(8, int(10 * sy))
+
+        pill = pygame.Surface((pill_w, pill_h), pygame.SRCALPHA)
+        pygame.draw.rect(pill, bg_col, (0, 0, pill_w, pill_h), border_radius=5)
+        pygame.draw.rect(pill, (*accent, 210), (0, 0, pill_w, pill_h), 1, border_radius=5)
+
+        # Animated double fast-forward arrows >>
+        phase = (tick_ms // 120) % 3
+        cy = pill_h // 2
+        th = max(4, int(4.5 * sy))
+        tw = max(5, int(6 * sx))
+        for idx in range(2):
+            alpha = 255 if phase != idx else 135
+            ox = pad_x + idx * (tw + max(1, int(2 * sx))) + (1 if phase == 2 else 0)
+            pts = [(ox, cy - th), (ox + tw, cy), (ox, cy + th)]
+            pygame.draw.polygon(pill, (*accent, alpha), pts)
+
+        pill.blit(lbl_s, (pad_x + icon_w + gap, (pill_h - lbl_s.get_height()) // 2))
+        screen.blit(pill, (px, py))
+
     def draw_choices(
         self,
         screen: pygame.Surface,
@@ -868,15 +1193,15 @@ class UIOverlay:
         entries: List[BacklogEntry],
         mouse_pos: Tuple[int, int],
     ) -> List[Tuple[pygame.Rect, int]]:
-        dim = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
-        dim.fill((10, 18, 42, 232))
-        screen.blit(dim, vp.topleft)
+        self._blit_alpha_rect(screen, vp, (10, 18, 42, 232))
 
         title_f = self.get_font(max(18, int(vp.h * 0.042)), bold=True)
         body_f = self.get_font(max(15, int(vp.h * 0.032)))
         screen.blit(render_outlined_text(title_f, "バックログ  (Esc / 右クリックで戻る)"), (vp.x + 28, vp.y + 18))
 
         voice_hits: List[Tuple[pygame.Rect, int]] = []
+        if not entries:
+            return voice_hits
         y = vp.bottom - 28
         start_idx = max(0, len(entries) - 1 - self.backlog_scroll)
         for idx in range(start_idx, -1, -1):
@@ -915,9 +1240,7 @@ class UIOverlay:
         open_t = min(1.0, max(0.0, self.menu_open_t))
         open_p = 1.0 - (1.0 - open_t) ** 3
 
-        dim = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
-        dim.fill((18, 28, 92, int(148 * open_p)))
-        screen.blit(dim, vp.topleft)
+        self._blit_alpha_rect(screen, vp, (18, 28, 92, int(148 * open_p)))
 
         assets = title_assets or {}
         sx = vp.w / 640.0
@@ -954,9 +1277,7 @@ class UIOverlay:
             if isinstance(bar_surf, pygame.Surface):
                 bw = max(1, int(bar_surf.get_width() * sx))
                 bh = max(1, int(bar_surf.get_height() * sy))
-                bs = pygame.transform.smoothscale(bar_surf, (bw, bh))
-                bs.set_alpha(item_alpha)
-                screen.blit(bs, (bx, r.centery - bh // 2))
+                screen.blit(self._get_scaled(bar_surf, (bw, bh), item_alpha), (bx, r.centery - bh // 2))
             else:
                 self._draw_ps2_button(screen, r, hov, fallback_font, fallback_label)
 
@@ -964,9 +1285,7 @@ class UIOverlay:
             if isinstance(item_surf, pygame.Surface):
                 iw = max(1, int(item_surf.get_width() * sx))
                 ih = max(1, int(item_surf.get_height() * sy))
-                it_s = pygame.transform.smoothscale(item_surf, (iw, ih))
-                it_s.set_alpha(item_alpha)
-                screen.blit(it_s, (bx, r.centery - ih // 2))
+                screen.blit(self._get_scaled(item_surf, (iw, ih), item_alpha), (bx, r.centery - ih // 2))
 
             if hov and open_p > 0.25:
                 icon_cx = bx + int(42 * sx)
@@ -975,8 +1294,7 @@ class UIOverlay:
                 rip_dur = 0.65
                 if self.menu_ripple_t < rip_dur:
                     p = self.menu_ripple_t / rip_dur
-                    ep = 1.0 - (1.0 - p) ** 2
-                    for ring_idx, delay in ((0, 0.0), (1, 0.18)):
+                    for delay in (0.0, 0.18):
                         rp = (p - delay) / (1.0 - delay) if p > delay else -1.0
                         if 0.0 <= rp <= 1.0:
                             rep = 1.0 - (1.0 - rp) ** 2
@@ -998,14 +1316,10 @@ class UIOverlay:
         box_x = vp.x + int(24 * sx)
         box_y = vp.y + int(228 * sy) + int((1.0 - open_p) * 10 * sy)
 
-        sh = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
-        sh.fill((12, 16, 52, int(168 * open_p)))
-        screen.blit(sh, (box_x + max(2, int(3 * sx)), box_y + max(2, int(3 * sy))))
-
-        box_surf = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
-        box_surf.fill((104, 110, 224, int(205 * open_p)))
-        pygame.draw.rect(box_surf, (170, 178, 255, int(235 * open_p)), (0, 0, box_w, box_h), 1)
-        screen.blit(box_surf, (box_x, box_y))
+        box_rect = pygame.Rect(box_x, box_y, box_w, box_h)
+        self._blit_alpha_rect(screen, box_rect.move(max(2, int(3 * sx)), max(2, int(3 * sy))), (12, 16, 52, int(168 * open_p)))
+        self._blit_alpha_rect(screen, box_rect, (104, 110, 224, int(205 * open_p)))
+        pygame.draw.rect(screen, (170, 178, 255), box_rect, 1)
 
         if open_p > 0.2:
             help_f = self.get_font(max(16, int(22 * sy)), bold=False)
@@ -1123,14 +1437,13 @@ class UIOverlay:
         bg_surf: Optional[pygame.Surface] = None,
         thumb_fn=None,
         title_assets: Optional[Dict[str, object]] = None,
+        stats_summary: Optional[Dict[str, object]] = None,
     ) -> List[Tuple[pygame.Rect, int]]:
-        """Render the OG-inspired 101-slot Save/Load list with amber selection, orbs, page tabs, and thumbnails."""
+        """Render the OG PS2 Save/Load UI with top glassy stats bar, full-bleed gold/indigo strips, AQDATA[21] badges, and PC helpers."""
         if bg_surf is not None:
-            self._draw_water_backdrop(screen, vp, bg_surf, alpha_dim=95)
+            self._draw_water_backdrop(screen, vp, bg_surf, alpha_dim=88)
         else:
-            dim = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
-            dim.fill((14, 28, 66, 220))
-            screen.blit(dim, vp.topleft)
+            self._blit_alpha_rect(screen, vp, (30, 38, 102, 165))
 
         sx = vp.w / 640.0
         sy = vp.h / 448.0
@@ -1141,57 +1454,103 @@ class UIOverlay:
         max_scroll = max(0, total_slots - visible_rows)
         self.save_scroll = max(0, min(max_scroll, self.save_scroll))
 
-        hf = self.get_font(max(14, int(vp.h * 0.032)), bold=True)
-        bf = self.get_font(max(12, int(vp.h * 0.024)), bold=True)
-        sf = self.get_font(max(10, int(vp.h * 0.020)))
+        hf = self.get_font(max(14, int(vp.h * 0.034)), bold=True)
+        bf = self.get_font(max(13, int(vp.h * 0.030)), bold=True)
+        sf = self.get_font(max(11, int(vp.h * 0.024)))
+        stat_px = max(13, int(17 * sy))
+        meta_px = max(13, int(16 * sy))
+        memo_px = max(12, int(14 * sy))
+        hint_px = max(12, int(14 * sy))
 
-        # Top OG header bar: SAVE/LOAD badge + page quick-jump tabs + PC back hint
-        hdr_text = "SAVE" if title.lower() == "save" else "LOAD"
-        hdr_w = int(76 * sx)
-        hdr_h = int(26 * sy)
-        hdr_x = vp.x + int(24 * sx)
-        hdr_y = vp.y + int(12 * sy)
-        pygame.draw.line(screen, (235, 245, 255), (vp.x, hdr_y + hdr_h // 2), (hdr_x, hdr_y + hdr_h // 2), 2)
-        hbox = pygame.Surface((hdr_w, hdr_h), pygame.SRCALPHA)
-        hbox.fill((12, 16, 26, 242))
-        pygame.draw.rect(hbox, (255, 255, 255, 245), (0, 0, hdr_w, hdr_h), 1)
-        screen.blit(hbox, (hdr_x, hdr_y))
-        ht = render_outlined_text(hf, hdr_text, color=(255, 255, 255), outline_color=(10, 18, 38), outline_px=1)
-        screen.blit(ht, (hdr_x + (hdr_w - ht.get_width()) // 2, hdr_y + (hdr_h - ht.get_height()) // 2))
+        # --- Top OG Glassy Ice-Blue Stats Bar ---
+        stats = stats_summary or {}
+        route_rate = int(stats.get("route_rate", 0))
+        clears = int(stats.get("clears", 0))
+        cg_rate = int(stats.get("cg_rate", 0))
+        play_sec = max(0, int(stats.get("play_seconds", 0)))
+        hrs, mins = divmod(play_sec // 60, 60)
 
-        # Page quick-jump tabs (QS, 01, 11, 21, ..., 91)
+        bar_rect = pygame.Rect(vp.x + int(12 * sx), vp.y + int(6 * sy), int(616 * sx), int(54 * sy))
+        self._blit_alpha_rect(screen, bar_rect.move(int(3 * sx), int(3 * sy)), (8, 12, 26, 170))
+        self._blit_alpha_rect(screen, bar_rect, (142, 184, 222, 196))
+        pygame.draw.line(screen, (220, 240, 255), (bar_rect.left, bar_rect.top), (bar_rect.right, bar_rect.top), 1)
+
+        pw_s = int(136 * sx)
+        ph_s = int(21 * sy)
+        stat_cells = [
+            (bar_rect.x + int(10 * sx), bar_rect.y + int(5 * sy), int(290 * sx), "sl_route_rate", "ルート達成率", f"{route_rate}%"),
+            (bar_rect.x + int(312 * sx), bar_rect.y + int(5 * sy), int(292 * sx), "sl_clear_cnt", "クリア回数", f"{clears}回"),
+            (bar_rect.x + int(10 * sx), bar_rect.y + int(29 * sy), int(290 * sx), "sl_cg_rate", "CG 達成率", f"{cg_rate}%"),
+            (bar_rect.x + int(312 * sx), bar_rect.y + int(29 * sy), int(292 * sx), "sl_play_time", "プレイ時間", f"{hrs:03d}h {mins:02d}m"),
+        ]
+        for cx, cy, cw, spr_key, fb_lbl, val_txt in stat_cells:
+            spr = assets.get(spr_key)
+            if isinstance(spr, pygame.Surface):
+                screen.blit(self._get_scaled(spr, (pw_s, ph_s)), (cx, cy))
+            else:
+                self._draw_og_config_box(screen, pygame.Rect(cx, cy, pw_s, ph_s), False, assets)
+                ls = self.render_ui_text(fb_lbl, memo_px, fallback_font=sf)
+                screen.blit(ls, (cx + int(8 * sx), cy + (ph_s - ls.get_height()) // 2))
+            vs = self.render_ui_text(val_txt, stat_px, color=(255, 255, 255), fallback_font=hf, advance_px=24)
+            screen.blit(vs, (cx + cw - vs.get_width() - int(8 * sx), cy + (ph_s - vs.get_height()) // 2))
+
+        # --- Compact PC Header & Page-Jump Strip ---
+        hdr_y = vp.y + int(64 * sy)
+        hdr_h = int(20 * sy)
+        hdr_x = vp.x + int(16 * sx)
+        hdr_spr_key = "cfg_save" if title.lower() == "save" else "cfg_load"
+        hdr_spr = assets.get(hdr_spr_key)
+        if isinstance(hdr_spr, pygame.Surface):
+            hdr_w = max(int(50 * sx), int(round(hdr_spr.get_width() * hdr_h / max(1, hdr_spr.get_height()))))
+            h_bg = pygame.Surface((hdr_w, hdr_h), pygame.SRCALPHA)
+            h_bg.fill((182, 26, 32, 232), (1, 1, max(1, hdr_w - 2), max(1, hdr_h - 2)))
+            h_bg.blit(self._get_scaled(hdr_spr, (hdr_w, hdr_h)), (0, 0))
+            screen.blit(h_bg, (hdr_x, hdr_y))
+        else:
+            hdr_w = int(60 * sx)
+            self._draw_og_config_box(screen, pygame.Rect(hdr_x, hdr_y, hdr_w, hdr_h), True, assets)
+            ht = self.render_ui_text("Save" if title.lower() == "save" else "Load", memo_px, fallback_font=bf)
+            screen.blit(ht, (hdr_x + (hdr_w - ht.get_width()) // 2, hdr_y + (hdr_h - ht.get_height()) // 2))
+
         self.save_page_rects = []
         page_starts = [0] + list(range(1, total_slots, 10))
-        px = hdr_x + hdr_w + int(10 * sx)
-        pw = int(27 * sx)
+        px = hdr_x + hdr_w + int(12 * sx)
+        pw = int(28 * sx)
         pgap = int(3 * sx)
-        ph = int(22 * sy)
-        py = hdr_y + (hdr_h - ph) // 2
-        for p_idx, p_start in enumerate(page_starts):
+        ph = hdr_h
+        for p_start in page_starts:
             p_end = 0 if p_start == 0 else min(total_slots - 1, p_start + 9)
             active_pg = p_start <= self.save_cursor <= p_end
-            pr = pygame.Rect(px + p_idx * (pw + pgap), py, pw, ph)
+            pr = pygame.Rect(px, hdr_y, pw, ph)
+            px += pw + pgap
             self.save_page_rects.append((pr, p_start))
-            pbox = pygame.Surface((pr.w, pr.h), pygame.SRCALPHA)
-            pbox.fill((205, 152, 42, 225) if active_pg else (36, 72, 138, 165))
-            pygame.draw.rect(pbox, (255, 245, 195) if active_pg else (160, 210, 250), (0, 0, pr.w, pr.h), 1)
-            screen.blit(pbox, pr.topleft)
+            self._blit_alpha_rect(screen, pr, (208, 154, 38, 228) if active_pg else (32, 86, 156, 175))
+            pygame.draw.line(
+                screen,
+                (255, 240, 175) if active_pg else (150, 205, 250),
+                (pr.left, pr.top),
+                (pr.right - 1, pr.top),
+                1,
+            )
             plbl = "QS" if p_start == 0 else f"{p_start:02d}"
-            ps = render_outlined_text(sf, plbl, color=(255, 255, 255) if active_pg else (215, 236, 255), outline_px=1)
+            ps = self.render_ui_text(plbl, max(11, int(13 * sy)), color=(255, 255, 255) if active_pg else (222, 238, 255), fallback_font=sf)
             screen.blit(ps, (pr.centerx - ps.get_width() // 2, pr.centery - ps.get_height() // 2))
 
-        back_s = render_outlined_text(sf, "Esc/右クリック:戻る", color=(225, 240, 255), outline_px=1)
+        back_s = self.render_ui_text("Esc/右クリック:戻る", max(11, int(13 * sy)), color=(225, 238, 255), fallback_font=sf)
         screen.blit(back_s, (vp.right - back_s.get_width() - int(14 * sx), hdr_y + (hdr_h - back_s.get_height()) // 2))
 
-        # Main 5-row OG horizontal strip list
+        # --- 5 Full-Bleed Edge-to-Edge OG Save Strips ---
         orb_swirl = assets.get("orb_swirl")
         orb_glow = assets.get("orb_glow")
+        sl_file_spr = assets.get("sl_file")
+        sl_prologue_spr = assets.get("sl_prologue")
+        sl_blue_bar_spr = assets.get("sl_blue_bar")
+        sl_memo_spr = assets.get("sl_memo")
+
         rects: List[Tuple[pygame.Rect, int]] = []
-        list_x = vp.x + int(18 * sx)
-        list_w = int(580 * sx)
-        top_y = vp.y + int(54 * sy)
-        row_h = int(60 * sy)
-        row_gap = int(6 * sy)
+        top_y = vp.y + int(88 * sy)
+        row_h = int(58 * sy)
+        row_gap = int(4 * sy)
 
         for row_i in range(visible_rows):
             slot_idx = self.save_scroll + row_i
@@ -1199,125 +1558,175 @@ class UIOverlay:
                 break
             st = slots[slot_idx]
             ry = top_y + row_i * (row_h + row_gap)
-            rect = pygame.Rect(list_x, ry, list_w, row_h)
+            rect = pygame.Rect(vp.x, ry, vp.w, row_h)
             rects.append((rect, slot_idx))
             hov = slot_idx == self.save_cursor
 
-            # OG translucent amber/gold active strip or navy inactive strip
-            strip = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
             if hov:
-                strip.fill((204, 150, 40, 178))
-                pygame.draw.rect(strip, (255, 235, 165, 235), (0, 0, rect.w, rect.h), 1)
+                self._blit_alpha_rect(screen, rect, (208, 156, 38, 185))
+                pygame.draw.line(screen, (255, 224, 130), (rect.left, rect.top), (rect.right, rect.top), 1)
+                pygame.draw.line(screen, (220, 190, 105), (rect.left, rect.bottom - 1), (rect.right, rect.bottom - 1), 1)
+            elif st is not None:
+                self._blit_alpha_rect(screen, rect, (28, 44, 92, 82))
             else:
-                strip.fill((22, 46, 98, 138))
-                pygame.draw.rect(strip, (125, 180, 235, 145), (0, 0, rect.w, rect.h), 1)
-            screen.blit(strip, rect.topleft)
+                self._blit_alpha_rect(screen, rect, (18, 28, 66, 34))
 
-            # OG orb on the left
-            orb_cx = rect.x + int(30 * sx)
+            # Left S-Orb
+            orb_cx = vp.x + int(38 * sx)
             orb_cy = rect.centery
-            orb_sz = int(46 * sy)
+            orb_sz = int(48 * sy)
             if hov and isinstance(orb_glow, pygame.Surface):
-                gs = pygame.transform.smoothscale(orb_glow, (int(orb_sz * 1.18), int(orb_sz * 1.18)))
-                screen.blit(gs, (orb_cx - gs.get_width() // 2, orb_cy - gs.get_height() // 2))
+                gsz = int(54 * sy)
+                screen.blit(self._get_scaled(orb_glow, (gsz, gsz)), (orb_cx - gsz // 2, orb_cy - gsz // 2))
             if isinstance(orb_swirl, pygame.Surface):
-                osurf = pygame.transform.smoothscale(orb_swirl, (orb_sz, orb_sz))
-                osurf.set_alpha(255 if hov else 140)
-                screen.blit(osurf, (orb_cx - orb_sz // 2, orb_cy - orb_sz // 2))
+                screen.blit(self._get_scaled(orb_swirl, (orb_sz, orb_sz), 255 if hov else 140), (orb_cx - orb_sz // 2, orb_cy - orb_sz // 2))
 
-            # Thumbnail on the right (when populated)
-            th_h = rect.h - int(10 * sy)
+            # Thumbnail on right (populated slots)
+            th_h = int(48 * sy)
             th_w = int(th_h * 4 / 3)
-            th_rect = pygame.Rect(rect.right - th_w - int(8 * sx), rect.y + int(5 * sy), th_w, th_h)
+            th_rect = pygame.Rect(vp.right - th_w - int(34 * sx), ry + (row_h - th_h) // 2, th_w, th_h)
             thumb = thumb_fn(st) if (st is not None and thumb_fn is not None) else None
             if isinstance(thumb, pygame.Surface):
-                screen.blit(pygame.transform.smoothscale(thumb, (th_w, th_h)), th_rect.topleft)
-                pygame.draw.rect(screen, (220, 242, 255) if hov else (130, 185, 235), th_rect, 1)
+                self._blit_alpha_rect(screen, th_rect.move(2, 2), (8, 12, 26, 150))
+                screen.blit(self._get_scaled(thumb, (th_w, th_h)), th_rect.topleft)
+                if hov:
+                    pygame.draw.rect(screen, (195, 225, 250), th_rect, 1)
 
-            # File badge + Metadata + Memo
-            bx = rect.x + int(64 * sx)
-            by = rect.y + int(6 * sy)
-            badge_w = int(84 * sx)
-            badge_h = int(20 * sy)
-            badge = pygame.Surface((badge_w, badge_h), pygame.SRCALPHA)
-            badge.fill((28, 108, 188, 225) if hov else (24, 82, 152, 195))
-            pygame.draw.rect(badge, (175, 228, 255, 220), (0, 0, badge_w, badge_h), 1)
-            screen.blit(badge, (bx, by))
-            file_lbl = "QuickSave" if slot_idx == 0 else f"File {slot_idx:02d}"
-            fls = render_outlined_text(
-                sf, file_lbl, color=(255, 242, 160) if slot_idx == 0 else (255, 255, 255), outline_px=1
-            )
-            screen.blit(fls, (bx + (badge_w - fls.get_width()) // 2, by + (badge_h - fls.get_height()) // 2))
-
-            tx = bx + badge_w + int(12 * sx)
-            avail_w = (th_rect.left if st is not None else rect.right) - tx - int(10 * sx)
-            if st is None:
-                empty_s = render_outlined_text(bf, "---- NO DATA ----", color=(185, 212, 242), outline_px=1)
-                screen.blit(empty_s, (tx, rect.centery - empty_s.get_height() // 2))
+            # Row 1: File sprite + slot# + Chapter bar + Date/Time
+            bx = vp.x + int(76 * sx)
+            by = ry + int(5 * sy)
+            fw_b = int(84 * sx)
+            fh_b = int(21 * sy)
+            if isinstance(sl_file_spr, pygame.Surface):
+                screen.blit(self._get_scaled(sl_file_spr, (fw_b, fh_b), 255 if hov else 190), (bx, by))
             else:
+                pygame.draw.rect(screen, (28, 96, 174), (bx, by, fw_b, fh_b))
+                fl_s = self.render_ui_text("File", memo_px, fallback_font=sf)
+                screen.blit(fl_s, (bx + int(6 * sx), by + (fh_b - fl_s.get_height()) // 2))
+
+            num_lbl = "QS" if slot_idx == 0 else f"{slot_idx:02d}"
+            num_s = self.render_ui_text(
+                num_lbl,
+                meta_px,
+                color=(255, 240, 145) if slot_idx == 0 else (255, 255, 255),
+                fallback_font=bf,
+            )
+            screen.blit(num_s, (bx + fw_b - num_s.get_width() - int(6 * sx), by + (fh_b - num_s.get_height()) // 2))
+
+            dx = bx + int(92 * sx)
+            avail_right = (th_rect.left if st is not None else vp.right - int(34 * sx)) - int(10 * sx)
+            if st is None:
+                empty_s = self.render_ui_text("---- NO DATA ----", meta_px, color=(190, 215, 245), fallback_font=bf)
+                screen.blit(empty_s, (dx, rect.centery - empty_s.get_height() // 2))
+            else:
+                cw_b = int(102 * sx)
+                if st.script_id == 0 and isinstance(sl_prologue_spr, pygame.Surface):
+                    screen.blit(self._get_scaled(sl_prologue_spr, (cw_b, fh_b), 255 if hov else 205), (dx, by))
+                else:
+                    if isinstance(sl_blue_bar_spr, pygame.Surface):
+                        screen.blit(self._get_scaled(sl_blue_bar_spr, (cw_b, fh_b), 255 if hov else 205), (dx, by))
+                    else:
+                        pygame.draw.rect(screen, (28, 96, 174), (dx, by, cw_b, fh_b))
+                    day_txt = f"{st.script_id}日目" if 1 <= st.script_id <= 21 else f"Scene {st.script_id}"
+                    ds = self.render_ui_text(day_txt, meta_px, color=(255, 255, 255), fallback_font=bf)
+                    screen.blit(ds, (dx + (cw_b - ds.get_width()) // 2, by + (fh_b - ds.get_height()) // 2))
+
                 dt_str = datetime.datetime.fromtimestamp(st.timestamp).strftime("%Y/%m/%d  %H:%M")
-                chap = self._script_chapter_tag(st.script_id)
-                meta_s = render_outlined_text(
-                    bf, f"{chap}   {dt_str}", color=(255, 250, 220) if hov else (210, 238, 255), outline_px=1
+                dts = self.render_ui_text(
+                    dt_str,
+                    meta_px,
+                    color=(255, 250, 224) if hov else (218, 238, 255),
+                    fallback_font=bf,
                 )
-                screen.blit(meta_s, (tx, by + (badge_h - meta_s.get_height()) // 2))
+                dt_x = dx + cw_b + int(10 * sx)
+                if dt_x + dts.get_width() <= avail_right:
+                    screen.blit(dts, (dt_x, by + (fh_b - dts.get_height()) // 2))
 
-                # Memo tag + dialogue line preview
-                memo_w = int(46 * sx)
-                memo_h = int(17 * sy)
-                my = rect.bottom - memo_h - int(7 * sy)
-                mbox = pygame.Surface((memo_w, memo_h), pygame.SRCALPHA)
-                mbox.fill((28, 108, 188, 215) if hov else (24, 82, 152, 180))
-                pygame.draw.rect(mbox, (165, 220, 250, 210), (0, 0, memo_w, memo_h), 1)
-                screen.blit(mbox, (bx, my))
-                ms = render_outlined_text(sf, "Memo", color=(240, 250, 255), outline_px=1)
-                screen.blit(ms, (bx + (memo_w - ms.get_width()) // 2, my + (memo_h - ms.get_height()) // 2))
+                # Row 2: Memo pill + dialogue snippet in PS2 bitmap font
+                my = ry + int(32 * sy)
+                mw_b = int(52 * sx)
+                mh_b = int(16 * sy)
+                if isinstance(sl_memo_spr, pygame.Surface):
+                    screen.blit(self._get_scaled(sl_memo_spr, (mw_b, mh_b), 255 if hov else 205), (bx, my))
+                else:
+                    pygame.draw.rect(screen, (28, 96, 174), (bx, my, mw_b, mh_b))
+                    ms_lbl = self.render_ui_text("Memo", memo_px, fallback_font=sf)
+                    screen.blit(ms_lbl, (bx + (mw_b - ms_lbl.get_width()) // 2, my + (mh_b - ms_lbl.get_height()) // 2))
 
-                raw_prev = (st.full_text or st.preview_text or "").replace("\n", " ").strip()
+                memo_tx = bx + mw_b + int(8 * sx)
+                memo_avail = max(40, avail_right - memo_tx)
+                raw_prev = (st.full_text or st.preview_text or "").replace("\n", " ").strip() or "(Scene)"
                 prev = raw_prev
-                while prev and sf.size(prev)[0] > avail_w:
-                    prev = prev[:-1]
+                if self._is_ps2_font_active() and self.ps2_font is not None:
+                    while prev and self.ps2_font.measure_line_width(prev, memo_px, advance_px=24, proportional_ascii=True) > memo_avail:
+                        prev = prev[:-1]
+                else:
+                    while prev and sf.size(prev)[0] > memo_avail:
+                        prev = prev[:-1]
                 if len(prev) < len(raw_prev) and prev:
                     prev = prev[:-1] + "…"
-                prev_s = render_outlined_text(sf, prev or "(Scene)", color=(255, 255, 255), outline_px=1)
-                screen.blit(prev_s, (tx, my + (memo_h - prev_s.get_height()) // 2))
+                prev_s = self.render_ui_text(prev, memo_px, color=(255, 255, 255), fallback_font=sf)
+                screen.blit(prev_s, (memo_tx, my + (mh_b - prev_s.get_height()) // 2))
 
-        # Right-edge ▲ / ▼ scroll buttons & slim scrollbar track
-        sb_x = list_x + list_w + int(8 * sx)
-        sb_w = int(18 * sx)
-        up_r = pygame.Rect(sb_x, top_y, sb_w, int(20 * sy))
-        dn_r = pygame.Rect(sb_x, top_y + visible_rows * row_h + (visible_rows - 1) * row_gap - int(20 * sy), sb_w, int(20 * sy))
+        # --- Right-Edge OG Scroll Arrows & Slim Track ---
+        arr_w = int(20 * sx)
+        arr_h = int(20 * sy)
+        sb_x = vp.right - int(26 * sx)
+        up_r = pygame.Rect(sb_x, top_y, arr_w, arr_h)
+        dn_r = pygame.Rect(sb_x, top_y + visible_rows * row_h + (visible_rows - 1) * row_gap - arr_h, arr_w, arr_h)
         self.save_up_rect = up_r
         self.save_down_rect = dn_r
-        pygame.draw.polygon(
-            screen,
-            (255, 255, 255) if self.save_scroll > 0 else (110, 140, 180),
-            [(up_r.centerx, up_r.top + 3), (up_r.left + 2, up_r.bottom - 3), (up_r.right - 2, up_r.bottom - 3)],
-        )
-        pygame.draw.polygon(
-            screen,
-            (255, 255, 255) if self.save_scroll < max_scroll else (110, 140, 180),
-            [(dn_r.centerx, dn_r.bottom - 3), (dn_r.left + 2, dn_r.top + 3), (dn_r.right - 2, dn_r.top + 3)],
-        )
+        up_spr = assets.get("sl_arrow_up")
+        dn_spr = assets.get("sl_arrow_down")
+        if isinstance(up_spr, pygame.Surface):
+            screen.blit(self._get_scaled(up_spr, (arr_w, arr_h), 255 if self.save_scroll > 0 else 100), up_r.topleft)
+        else:
+            pygame.draw.polygon(
+                screen,
+                (255, 255, 255) if self.save_scroll > 0 else (110, 140, 180),
+                [(up_r.centerx, up_r.top + 3), (up_r.left + 2, up_r.bottom - 3), (up_r.right - 2, up_r.bottom - 3)],
+            )
+        if isinstance(dn_spr, pygame.Surface):
+            screen.blit(self._get_scaled(dn_spr, (arr_w, arr_h), 255 if self.save_scroll < max_scroll else 100), dn_r.topleft)
+        else:
+            pygame.draw.polygon(
+                screen,
+                (255, 255, 255) if self.save_scroll < max_scroll else (110, 140, 180),
+                [(dn_r.centerx, dn_r.bottom - 3), (dn_r.left + 2, dn_r.top + 3), (dn_r.right - 2, dn_r.top + 3)],
+            )
         track_y = up_r.bottom + int(6 * sy)
         track_h = max(20, dn_r.top - int(6 * sy) - track_y)
-        pygame.draw.rect(screen, (36, 72, 132), (sb_x + sb_w // 2 - 2, track_y, 4, track_h), border_radius=2)
+        pygame.draw.rect(screen, (36, 72, 132), (sb_x + arr_w // 2 - 2, track_y, 4, track_h), border_radius=2)
         if max_scroll > 0:
             thumb_h = max(16, int(track_h * visible_rows / total_slots))
             thumb_y = track_y + int((track_h - thumb_h) * (self.save_scroll / max_scroll))
-            pygame.draw.rect(screen, (235, 245, 255), (sb_x + sb_w // 2 - 3, thumb_y, 6, thumb_h), border_radius=3)
+            pygame.draw.rect(screen, (235, 245, 255), (sb_x + arr_w // 2 - 3, thumb_y, 6, thumb_h), border_radius=3)
 
-        # Bottom PC hint bar (translucent OG periwinkle/blue strip)
-        hint_rect = pygame.Rect(list_x, vp.bottom - int(42 * sy), list_w, int(28 * sy))
-        hbox_b = pygame.Surface((hint_rect.w, hint_rect.h), pygame.SRCALPHA)
-        hbox_b.fill((88, 102, 208, 180))
-        pygame.draw.rect(hbox_b, (168, 182, 255, 220), (0, 0, hint_rect.w, hint_rect.h), 1)
-        screen.blit(hbox_b, hint_rect.topleft)
-        hint_txt = f"Slot {self.save_cursor:02d}/{total_slots - 1}   Click/Enter: 決定   Wheel/↑↓: 移動   PgUp/PgDn: ページ   Esc/右クリック: 戻る"
-        hs = render_outlined_text(sf, hint_txt, color=(255, 255, 255), outline_px=1)
-        screen.blit(hs, (hint_rect.x + int(10 * sx), hint_rect.centery - hs.get_height() // 2))
+        # --- Bottom OG Translucent Slate-Blue Help Strip ---
+        hint_rect = pygame.Rect(vp.x + int(36 * sx), vp.y + int(402 * sy), int(568 * sx), int(38 * sy))
+        self._blit_alpha_rect(screen, hint_rect, (100, 145, 198, 175))
 
-        # Confirmation modal if active
+        l1 = self.render_ui_text("方向キー上下・ホイールでファイルを選んでください。", hint_px, color=(255, 255, 255), fallback_font=sf)
+        screen.blit(l1, (hint_rect.x + int(12 * sx), hint_rect.y + int(3 * sy)))
+
+        btn_c = assets.get("ps2_btn_circle")
+        btn_x = assets.get("ps2_btn_cross")
+        ic_sz = max(12, int(15 * sy))
+        lx = hint_rect.x + int(12 * sx)
+        ly = hint_rect.y + int(20 * sy)
+        if isinstance(btn_c, pygame.Surface):
+            screen.blit(self._get_scaled(btn_c, (ic_sz, ic_sz)), (lx, ly))
+            lx += ic_sz + int(4 * sx)
+        s_dec = self.render_ui_text("Click/Enter＝決定   ", hint_px, color=(255, 255, 255), fallback_font=sf)
+        screen.blit(s_dec, (lx, ly))
+        lx += s_dec.get_width()
+        if isinstance(btn_x, pygame.Surface):
+            screen.blit(self._get_scaled(btn_x, (ic_sz, ic_sz)), (lx, ly))
+            lx += ic_sz + int(4 * sx)
+        s_bak = self.render_ui_text(f"Esc/右クリック＝戻る   (Slot {self.save_cursor:02d}/{total_slots - 1})", hint_px, color=(235, 245, 255), fallback_font=sf)
+        screen.blit(s_bak, (lx, ly))
+
+        # --- Confirmation modal if active ---
         self.save_confirm_yes_rect = None
         self.save_confirm_no_rect = None
         if self.save_confirm_slot is not None:
@@ -1325,7 +1734,7 @@ class UIOverlay:
             modal_dim.fill((6, 12, 30, 165))
             screen.blit(modal_dim, vp.topleft)
 
-            mw, mh = int(340 * sx), int(128 * sy)
+            mw, mh = int(360 * sx), int(128 * sy)
             mrect = pygame.Rect(vp.centerx - mw // 2, vp.centery - mh // 2, mw, mh)
             msg = (
                 f"File {self.save_confirm_slot:02d} に上書きセーブしますか？"
@@ -1334,18 +1743,27 @@ class UIOverlay:
             )
             if self.save_confirm_slot == 0:
                 msg = "QuickSave に上書きしますか？" if title.lower() == "save" else "QuickSave をロードしますか？"
-            self._draw_ps2_help_box(screen, mrect, bf, msg)
+            pygame.draw.rect(screen, (8, 10, 22), mrect.move(4, 4))
+            mpanel = pygame.Surface((mrect.w, mrect.h), pygame.SRCALPHA)
+            mpanel.fill((96, 126, 208, 232))
+            screen.blit(mpanel, mrect.topleft)
+            m_txt = self.render_ui_text(msg, max(14, int(17 * sy)), color=(255, 255, 255), fallback_font=bf)
+            screen.blit(m_txt, (mrect.centerx - m_txt.get_width() // 2, mrect.y + int(22 * sy)))
 
-            btn_w, btn_h = int(96 * sx), int(30 * sy)
-            by = mrect.bottom - btn_h - int(14 * sy)
-            yes_r = pygame.Rect(mrect.centerx - btn_w - int(14 * sx), by, btn_w, btn_h)
-            no_r = pygame.Rect(mrect.centerx + int(14 * sx), by, btn_w, btn_h)
+            btn_w, btn_h = int(96 * sx), int(28 * sy)
+            by_m = mrect.bottom - btn_h - int(16 * sy)
+            yes_r = pygame.Rect(mrect.centerx - btn_w - int(14 * sx), by_m, btn_w, btn_h)
+            no_r = pygame.Rect(mrect.centerx + int(14 * sx), by_m, btn_w, btn_h)
             self.save_confirm_yes_rect = yes_r
             self.save_confirm_no_rect = no_r
             y_hov = yes_r.collidepoint(mouse_pos) or self.save_confirm_cursor == 0
             n_hov = no_r.collidepoint(mouse_pos) or self.save_confirm_cursor == 1
-            self._draw_og_pill(screen, yes_r, y_hov, bf, "はい", arrow_outside=False)
-            self._draw_og_pill(screen, no_r, n_hov, bf, "いいえ", arrow_outside=False)
+            self._draw_og_config_box(screen, yes_r, y_hov, assets)
+            y_ts = self.render_ui_text("はい", max(13, int(16 * sy)), fallback_font=bf)
+            screen.blit(y_ts, (yes_r.centerx - y_ts.get_width() // 2, yes_r.centery - y_ts.get_height() // 2))
+            self._draw_og_config_box(screen, no_r, n_hov, assets)
+            n_ts = self.render_ui_text("いいえ", max(13, int(16 * sy)), fallback_font=bf)
+            screen.blit(n_ts, (no_r.centerx - n_ts.get_width() // 2, no_r.centery - n_ts.get_height() // 2))
 
         return rects
 
@@ -1355,27 +1773,30 @@ class UIOverlay:
         vp: pygame.Rect,
         mouse_pos: Tuple[int, int],
         bg_surf: Optional[pygame.Surface] = None,
+        title_assets: Optional[Dict[str, object]] = None,
     ) -> List[pygame.Rect]:
-        """PS2 Missing Blue Config tree menu with OG white-outlined buttons and idle-only help box."""
+        """PS2 Missing Blue Config tree menu using AQDATA[21] sprites, crimson highlight, cyan bevel frames, and PS2 bitmap font."""
         if bg_surf is not None:
             self._draw_water_backdrop(screen, vp, bg_surf, alpha_dim=75)
         else:
-            dim = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
-            dim.fill((24, 40, 96, 220))
-            screen.blit(dim, vp.topleft)
+            self._blit_alpha_rect(screen, vp, (34, 42, 112, 165))
 
+        assets = title_assets or {}
         open_p = 1.0 - (1.0 - min(1.0, max(0.0, self.opt_open_t))) ** 3
         sx = vp.w / 640.0
         sy = vp.h / 448.0
-        bf = self.get_font(max(13, int(vp.h * 0.030)), bold=True)
         vf = self.get_font(max(12, int(vp.h * 0.026)), bold=True)
         hf = self.get_font(max(13, int(vp.h * 0.029)))
+        serif_f = self.get_serif_font(max(14, int(19 * sy)), bold=True)
+        val_px = max(12, int(15 * sy))
 
         font_name = self.fonts[self.settings.font_index % len(self.fonts)][0] if self.fonts else "Default"
         rows = [
             ("Message", "瞬間" if self.settings.text_speed_cps == 0 else f"{self.settings.text_speed_cps} 文字/秒", None, "文字の表示速度を設定します\nクリック・←/→で変更、Esc・右クリックで戻る"),
             ("AutoWait", f"{self.settings.auto_delay_ms} ms", None, "オートモード時の待機時間を設定します\nクリック・←/→で変更、Esc・右クリックで戻る"),
             ("FastPace", "ON" if self.settings.fast_pacing else "OFF (原作)", None, "演出やフェードの速度を短縮します\nクリック・←/→で切替"),
+            ("SkipMode", "既読のみ" if self.settings.skip_read_only else "全て", None, "自動スキップ(E)の対象を設定します\n既読のみ / 全て (Ctrlは常に強制スキップ)"),
+            ("SkipChoice", "選択肢で解除" if self.settings.skip_stop_on_choice else "継続", None, "選択肢で自動スキップを解除するか設定します\nクリック・←/→で切替"),
             ("TextHook", "ON" if self.settings.texthooker else "OFF", None, "台詞をクリップボードへ自動コピーします\nクリック・←/→で切替"),
             ("BGM", f"{int(self.settings.bgm_volume * 100)}%", self.settings.bgm_volume, "BGMの音量を調整します\nクリック・←/→で調整"),
             ("Voice", f"{int(self.settings.voice_volume * 100)}%", self.settings.voice_volume, "ボイスの音量を調整します\nクリック・←/→で調整"),
@@ -1384,80 +1805,117 @@ class UIOverlay:
             ("Screen", "Fullscreen" if self.settings.fullscreen else "Windowed", None, "フルスクリーン表示を切り替えます (F11)\nクリック・←/→で切替"),
         ]
 
-        tree_x = vp.x + int(74 * sx)
-        top_y = vp.y + int(28 * sy) + int((1.0 - open_p) * 8 * sy)
-        row_h = max(22, int(28 * sy))
-        gap = max(5, int(9 * sy))
-        line_a = int(240 * open_p)
-        pygame.draw.line(screen, (235, 245, 255, line_a), (vp.x, top_y + row_h // 2), (tree_x, top_y + row_h // 2), 2)
+        tree_x = vp.x + int(106 * sx)
+        top_y = vp.y + int(18 * sy) + int((1.0 - open_p) * 6 * sy)
+        row_h = max(20, int(24 * sy))
+        gap = max(4, int(7 * sy))
+        line_a = int(245 * open_p)
+        pygame.draw.line(screen, (242, 248, 255, line_a), (vp.x, top_y + row_h // 2), (tree_x, top_y + row_h // 2), 2)
         pygame.draw.line(
             screen,
-            (235, 245, 255, line_a),
+            (242, 248, 255, line_a),
             (tree_x, top_y + row_h // 2),
             (tree_x, top_y + (len(rows) - 1) * (row_h + gap) + row_h // 2),
             2,
         )
 
-        label_w = int(104 * sx)
-        val_x = tree_x + int(12 * sx) + label_w + int(16 * sx)
-        val_w = int(146 * sx)
+        val_btn_w = max(18, int(22 * sx))
+        val_btn_gap = max(3, int(4 * sx))
+        minus_x = vp.x + int(246 * sx)
+        val_x = minus_x + val_btn_w + val_btn_gap
+        val_w = int(124 * sx)
+        plus_x = val_x + val_w + val_btn_gap
+        arr_spr = assets.get("cfg_arrow_r")
+        arr_sz = max(9, int(12 * sy))
 
+        self.opt_minus_rects = []
+        self.opt_plus_rects = []
+        self.opt_bar_rects = {}
         rects: List[pygame.Rect] = []
         for i, (k, v, bar_ratio, _desc) in enumerate(rows):
             ry = top_y + i * (row_h + gap)
-            pygame.draw.line(screen, (235, 245, 255, line_a), (tree_x, ry + row_h // 2), (tree_x + int(12 * sx), ry + row_h // 2), 2)
-            lbl_rect = pygame.Rect(tree_x + int(12 * sx), ry, label_w, row_h)
-            val_rect = pygame.Rect(val_x, ry, val_w, row_h)
-            hit_rect = pygame.Rect(lbl_rect.x, ry, val_rect.right - lbl_rect.x, row_h)
-            rects.append(hit_rect)
+            mid_y = ry + row_h // 2
+            tick_end = tree_x + int(12 * sx)
+            pygame.draw.line(screen, (242, 248, 255, line_a), (tree_x, mid_y), (tick_end, mid_y), 2)
             hov = i == self.opt_cursor
 
-            # OG white-outlined label button
-            lbox = pygame.Surface((lbl_rect.w, lbl_rect.h), pygame.SRCALPHA)
-            lfill = (12, 16, 26, int(242 * open_p)) if hov else (68, 126, 192, int(145 * open_p))
-            lbd = (255, 255, 255, int(245 * open_p)) if hov else (220, 238, 255, int(195 * open_p))
-            lbox.fill(lfill)
-            pygame.draw.rect(lbox, lbd, (0, 0, lbl_rect.w, lbl_rect.h), 1)
-            screen.blit(lbox, lbl_rect.topleft)
+            # Uniform OG cyan-framed serif pills for all 11 rows (consistent font, weight, baseline & glow)
+            sh_lbl = serif_f.render(k, True, (18, 42, 86))
+            sh_lbl.set_alpha(int(180 * open_p))
+            fg_lbl = serif_f.render(k, True, (255, 255, 255))
+            if open_p < 0.99:
+                fg_lbl.set_alpha(int(255 * open_p))
+            lbl_w = max(int(42 * sx), fg_lbl.get_width() + int(16 * sx))
+            lbl_rect = pygame.Rect(tick_end, ry, lbl_w, row_h)
+            self._draw_og_config_box(screen, lbl_rect, hov, assets, open_p=open_p)
+            tx = lbl_rect.x + (lbl_rect.w - fg_lbl.get_width()) // 2
+            ty = lbl_rect.centery - fg_lbl.get_height() // 2
+            screen.blit(sh_lbl, (tx + 1, ty + 1))
+            screen.blit(fg_lbl, (tx, ty))
 
-            ks = render_outlined_text(bf, k, color=(255, 255, 255) if hov else (235, 245, 255), outline_color=(10, 18, 38), outline_px=1)
-            ks.set_alpha(int(255 * open_p))
-            screen.blit(ks, (lbl_rect.x + int(10 * sx), lbl_rect.centery - ks.get_height() // 2))
+            # OG right indicator arrow outside every label pill
+            ax = lbl_rect.right + int(4 * sx)
+            ay = mid_y - arr_sz // 2
+            if isinstance(arr_spr, pygame.Surface):
+                screen.blit(self._get_scaled(arr_spr, (arr_sz, arr_sz), int((255 if hov else 190) * open_p)), (ax, ay))
+            else:
+                acol = (255, 255, 255, int((255 if hov else 190) * open_p))
+                pygame.draw.polygon(screen, acol, [(ax, mid_y - 4), (ax + 7, mid_y), (ax, mid_y + 4)])
 
+            # OG branch connector from arrow to controls on active row
             if hov:
-                ax = lbl_rect.right + int(5 * sx)
-                ay = lbl_rect.centery
-                pygame.draw.polygon(screen, (245, 250, 255), [(ax, ay - 4), (ax + 6, ay), (ax, ay + 4)])
+                conn_x0 = ax + arr_sz + int(3 * sx)
+                if conn_x0 < minus_x:
+                    pygame.draw.line(screen, (242, 248, 255, line_a), (conn_x0, mid_y), (minus_x, mid_y), 2)
 
-            # Crisp white-outlined value box (+ volume bar for BGM/Voice/SE)
-            vbox = pygame.Surface((val_rect.w, val_rect.h), pygame.SRCALPHA)
-            vfill = (20, 32, 64, int(215 * open_p)) if hov else (44, 88, 148, int(135 * open_p))
-            vbox.fill(vfill)
+            minus_rect = pygame.Rect(minus_x, ry, val_btn_w, row_h)
+            val_rect = pygame.Rect(val_x, ry, val_w, row_h)
+            plus_rect = pygame.Rect(plus_x, ry, val_btn_w, row_h)
+            self.opt_minus_rects.append(minus_rect)
+            self.opt_plus_rects.append(plus_rect)
             if bar_ratio is not None:
-                fw = int((val_rect.w - 4) * max(0.0, min(1.0, bar_ratio)))
-                if fw > 0:
-                    bar_col = (110, 200, 255, int(175 * open_p)) if hov else (90, 165, 225, int(125 * open_p))
-                    pygame.draw.rect(vbox, bar_col, (2, 2, fw, val_rect.h - 4))
-            pygame.draw.rect(vbox, lbd, (0, 0, val_rect.w, val_rect.h), 1)
-            screen.blit(vbox, val_rect.topleft)
+                self.opt_bar_rects[i] = val_rect
+            hit_rect = pygame.Rect(lbl_rect.x, ry, plus_rect.right - lbl_rect.x, row_h)
+            rects.append(hit_rect)
 
-            val_col = (255, 245, 180) if hov else (230, 244, 255)
-            vs = render_outlined_text(vf, v, color=val_col, outline_color=(10, 20, 44), outline_px=1)
-            vs.set_alpha(int(255 * open_p))
+            # Matching OG cyan-beveled "-" button
+            m_hov = minus_rect.collidepoint(mouse_pos)
+            self._draw_og_config_box(screen, minus_rect, active=m_hov, assets=assets, open_p=open_p, border_active=hov)
+            arm = max(3, int(4.5 * sx))
+            pygame.draw.line(screen, (245, 250, 255), (minus_rect.centerx - arm, mid_y), (minus_rect.centerx + arm, mid_y), 2)
+
+            # Center value pill (+ 5%-snapped clickable volume bar for BGM/Voice/SE)
+            self._draw_og_config_box(
+                screen,
+                val_rect,
+                active=False,
+                assets=assets,
+                open_p=open_p,
+                bar_ratio=bar_ratio,
+                border_active=hov,
+            )
+            val_col = (255, 248, 200) if hov else (238, 246, 255)
+            vs = self.render_ui_text(v, val_px, color=val_col, fallback_font=vf)
+            if open_p < 0.99:
+                vs.set_alpha(int(255 * open_p))
             screen.blit(vs, (val_rect.centerx - vs.get_width() // 2, val_rect.centery - vs.get_height() // 2))
 
-        # Idle-only periwinkle help box on lower right (never overlaps option rows)
-        if self.opt_idle_t >= 2.5:
-            fade_p = min(1.0, (self.opt_idle_t - 2.5) / 0.25)
-            help_rect = pygame.Rect(vp.x + int(368 * sx), vp.y + int(272 * sy), int(252 * sx), int(152 * sy))
-            desc = rows[self.opt_cursor % len(rows)][3]
-            if fade_p >= 0.99:
-                self._draw_ps2_help_box(screen, help_rect, hf, desc)
-            else:
-                tmp = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-                self._draw_ps2_help_box(tmp, help_rect, hf, desc)
-                tmp.set_alpha(int(255 * fade_p))
-                screen.blit(tmp, (0, 0))
+            # Matching OG cyan-beveled "+" button
+            p_hov = plus_rect.collidepoint(mouse_pos)
+            self._draw_og_config_box(screen, plus_rect, active=p_hov, assets=assets, open_p=open_p, border_active=hov)
+            pygame.draw.line(screen, (245, 250, 255), (plus_rect.centerx - arm, mid_y), (plus_rect.centerx + arm, mid_y), 2)
+            pygame.draw.line(screen, (245, 250, 255), (plus_rect.centerx, mid_y - arm), (plus_rect.centerx, mid_y + arm), 2)
+
+        # Immediate OG periwinkle help box on lower right (strictly clear of plus_rect.right <= 422*sx)
+        help_rect = pygame.Rect(vp.x + int(430 * sx), vp.y + int(282 * sy), int(198 * sx), int(148 * sy))
+        desc = rows[self.opt_cursor % len(rows)][3]
+        if open_p >= 0.99:
+            self._draw_ps2_help_box(screen, help_rect, hf, desc)
+        else:
+            tmp = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+            self._draw_ps2_help_box(tmp, help_rect, hf, desc)
+            tmp.set_alpha(int(255 * open_p))
+            screen.blit(tmp, (0, 0))
         return rects
 
     def draw_bonus_hub(
@@ -1468,119 +1926,130 @@ class UIOverlay:
         stats: StatsData,
         total_bgs: int,
         mouse_pos: Tuple[int, int],
+        title_assets: Optional[Dict[str, object]] = None,
     ) -> List[pygame.Rect]:
-        """PS2 Missing Blue Bonus hub with top stats bar, tree menu, and periwinkle help box."""
-        self._draw_water_backdrop(screen, vp, bg_surf, alpha_dim=75)
+        """OG PS2 Bonus Hub with glassy AQDATA[21] stats bar, Complete badge, animated cyan-bevel serif tree, and periwinkle help box."""
+        self._draw_water_backdrop(screen, vp, bg_surf, alpha_dim=95)
+        self._blit_alpha_rect(screen, vp, (18, 24, 72, 72))
 
-        bf = self.get_font(max(14, int(vp.h * 0.028)), bold=True)
-        hf = self.get_font(max(14, int(vp.h * 0.029)))
+        assets = title_assets or {}
+        open_p = 1.0 - (1.0 - min(1.0, max(0.0, self.bonus_open_t))) ** 3
+        sx = vp.w / 640.0
+        sy = vp.h / 448.0
+        hf = self.get_font(max(13, int(vp.h * 0.030)))
+        sf = self.get_font(max(11, int(vp.h * 0.024)))
+        serif_f = self.get_serif_font(max(14, int(19 * sy)), bold=True)
+        stat_px = max(13, int(17 * sy))
 
-        # Top PS2 stats bar (ルート達成率 / クリア回数 / CG達成率 / プレイ時間)
-        bar_rect = pygame.Rect(vp.x + int(vp.w * 0.03), vp.y + int(vp.h * 0.03), int(vp.w * 0.94), int(vp.h * 0.16))
-        pygame.draw.rect(screen, (10, 12, 24), bar_rect.move(3, 3))
-        bar_surf = pygame.Surface((bar_rect.w, bar_rect.h), pygame.SRCALPHA)
-        bar_surf.fill((125, 190, 232, 215))
-        pygame.draw.rect(bar_surf, (210, 240, 255), bar_surf.get_rect(), width=1)
-        screen.blit(bar_surf, bar_rect.topleft)
-
+        # --- Top OG Glassy Ice-Blue Stats Bar (matches Save/Load & OG Bonus) ---
         cp_count = min(98, len(set(stats.seen_blocks)))
         route_pct = min(100, int(round((cp_count / 98.0) * 100))) if cp_count > 0 else min(100, int(round(len(set(stats.seen_scripts)) / 21.0 * 100)))
-        cg_pct = min(100, int(round(len(set(stats.seen_bgs)) / max(1, total_bgs) * 100)))
+        cg_pct = min(100, int(round(len(set(stats.seen_cgs)) / 192.0 * 100))) if stats.seen_cgs else min(100, int(round(len(set(stats.seen_bgs)) / max(1, total_bgs) * 100)))
         mins = int(stats.play_seconds // 60)
         hrs, rem_m = mins // 60, mins % 60
-        end_cnt = len(set(stats.cleared_endings))
-        clear_val = f"{stats.clears}回 ({end_cnt}/51)" if end_cnt > 0 else f"{stats.clears}回"
+
+        bar_y = vp.y + int(6 * sy) - int((1.0 - open_p) * 14 * sy)
+        bar_rect = pygame.Rect(vp.x + int(12 * sx), bar_y, int(616 * sx), int(54 * sy))
+        self._blit_alpha_rect(screen, bar_rect.move(int(3 * sx), int(3 * sy)), (8, 12, 26, int(170 * open_p)))
+        self._blit_alpha_rect(screen, bar_rect, (142, 184, 222, int(196 * open_p)))
+        pygame.draw.line(screen, (220, 240, 255), (bar_rect.left, bar_rect.top), (bar_rect.right, bar_rect.top), 1)
+
+        pw_s = int(136 * sx)
+        ph_s = int(21 * sy)
         stat_cells = [
-            ("ルート達成率", f"{route_pct}%"),
-            ("クリア回数", clear_val),
-            ("CG達成率", f"{cg_pct}%"),
-            ("プレイ時間", f"{hrs:03d}h {rem_m:02d}m"),
+            (bar_rect.x + int(10 * sx), bar_rect.y + int(5 * sy), int(290 * sx), "sl_route_rate", "ルート達成率", f"{route_pct}%"),
+            (bar_rect.x + int(312 * sx), bar_rect.y + int(5 * sy), int(292 * sx), "sl_clear_cnt", "クリア回数", f"{stats.clears}回"),
+            (bar_rect.x + int(10 * sx), bar_rect.y + int(29 * sy), int(290 * sx), "sl_cg_rate", "CG 達成率", f"{cg_pct}%"),
+            (bar_rect.x + int(312 * sx), bar_rect.y + int(29 * sy), int(292 * sx), "sl_play_time", "プレイ時間", f"{hrs:03d}h {rem_m:02d}m"),
         ]
-        cw = bar_rect.w // 2
-        ch = bar_rect.h // 2
-        for idx, (lbl, val) in enumerate(stat_cells):
-            cx = bar_rect.x + (idx % 2) * cw + 8
-            cy = bar_rect.y + (idx // 2) * ch + 5
-            pill = pygame.Rect(cx, cy, int(cw * 0.50), ch - 10)
-            self._draw_ps2_button(screen, pill, False, bf, lbl)
-            vs = render_outlined_text(bf, val, color=(255, 255, 255), outline_color=(16, 32, 68), outline_px=2)
-            screen.blit(vs, (pill.right + 14, pill.centery - vs.get_height() // 2))
+        for cx, cy, cw, spr_key, fb_lbl, val_txt in stat_cells:
+            spr = assets.get(spr_key)
+            if isinstance(spr, pygame.Surface):
+                screen.blit(self._get_scaled(spr, (pw_s, ph_s), int(255 * open_p)), (cx, cy))
+            else:
+                self._draw_og_config_box(screen, pygame.Rect(cx, cy, pw_s, ph_s), False, assets, open_p=open_p)
+                ls = self.render_ui_text(fb_lbl, max(12, int(14 * sy)), fallback_font=sf)
+                screen.blit(ls, (cx + int(8 * sx), cy + (ph_s - ls.get_height()) // 2))
+            vs = self.render_ui_text(val_txt, stat_px, color=(255, 255, 255), fallback_font=hf, advance_px=24)
+            screen.blit(vs, (cx + cw - vs.get_width() - int(8 * sx), cy + (ph_s - vs.get_height()) // 2))
 
+        # --- OG Complete badge + count below stats bar on the right ---
+        comp_y = vp.y + int(70 * sy) + int((1.0 - open_p) * 8 * sy)
+        comp_spr = assets.get("bonus_complete")
+        if isinstance(comp_spr, pygame.Surface):
+            cw_c = int(106 * sx)
+            ch_c = max(18, int(24 * sy))
+            screen.blit(self._get_scaled(comp_spr, (cw_c, ch_c), int(255 * open_p)), (vp.x + int(432 * sx), comp_y))
+            cp_s = self.render_ui_text(f"{cp_count}", stat_px, color=(255, 255, 255), fallback_font=hf)
+            screen.blit(cp_s, (vp.right - cp_s.get_width() - int(22 * sx), comp_y + (ch_c - cp_s.get_height()) // 2))
+        else:
+            comp_s = self.render_ui_text(f"Complete  {cp_count}", stat_px, color=(235, 248, 255), fallback_font=hf)
+            screen.blit(comp_s, (vp.right - comp_s.get_width() - int(22 * sx), comp_y))
+
+        # --- Left Tree Menu (OG cyan-bevel serif pills + crimson highlight) ---
         items = [
-            ("CG.Gallery", True, "ゲーム中に見たイベントCGを閲覧します\nクリック・Enterで次に進みます"),
-            ("3DMap", True, "3Dフローチャートを閲覧します\nクリック・Enterで次に進みます"),
-            ("SE.Test", True, "ゲーム中の効果音を聴くことができます\nクリック・Enterで次に進みます"),
-            ("BGM.Test", stats.clears >= 1 or self.cg_unlock_all, "ゲーム中のBGMを聴くことができます\nクリック・Enterで次に進みます"),
-            ("Voice.Test", stats.clears >= 1 or self.cg_unlock_all, "ゲーム中のボイスを聴くことができます\nクリック・Enterで次に進みます"),
-            ("Movie.Theater", stats.clears >= 1 or self.cg_unlock_all, "オープニングやクリア済みエンディングを再生します\nクリック・Enterで次に進みます"),
+            ("CG.Gallery", True, True, "ゲーム中に見たイベントグラフィックを\nいつでも見ることができます\nClick・Enterで次に進みます"),
+            ("3DMap", True, False, "3Dフローチャートを閲覧します\nClick・Enterで次に進みます"),
+            ("SE.Test", True, True, "ゲーム中の効果音を聴くことができます\nClick・Enterで次に進みます"),
+            ("BGM.Test", stats.clears >= 1 or self.cg_unlock_all, True, "ゲーム中のBGMを聴くことができます\nClick・Enterで次に進みます"),
+            ("Voice.Test", stats.clears >= 1 or self.cg_unlock_all, True, "ゲーム中のボイスを聴くことができます\nClick・Enterで次に進みます"),
+            ("Movie.Theater", stats.clears >= 1 or self.cg_unlock_all, True, "オープニングやクリア済みエンディングを\n再生します\nClick・Enterで次に進みます"),
         ]
-        tree_x = vp.x + int(vp.w * 0.20)
-        top_y = vp.y + int(vp.h * 0.29)
-        row_h = max(24, int(vp.h * 0.066))
-        gap = max(5, int(vp.h * 0.014))
-        pygame.draw.line(screen, (235, 245, 255), (vp.x, top_y + row_h // 2), (tree_x, top_y + row_h // 2), 2)
-        pygame.draw.line(
-            screen,
-            (235, 245, 255),
-            (tree_x, top_y + row_h // 2),
-            (tree_x, top_y + (len(items) - 1) * (row_h + gap) + row_h // 2),
-            2,
-        )
+        tree_x = vp.x + int(122 * sx)
+        top_y = vp.y + int(134 * sy) + int((1.0 - open_p) * 10 * sy)
+        row_h = max(20, int(24 * sy))
+        gap = max(5, int(8 * sy))
+        line_a = int(245 * open_p)
+        pygame.draw.line(screen, (242, 248, 255, line_a), (vp.x, top_y + row_h // 2), (tree_x, top_y + row_h // 2), 2)
+        spine_end = top_y + int((len(items) - 1) * (row_h + gap) * open_p) + row_h // 2
+        pygame.draw.line(screen, (242, 248, 255, line_a), (tree_x, top_y + row_h // 2), (tree_x, spine_end), 2)
 
-        # Complete Panels (CP) counter on the right (98 macro blocks, matching PS2 Bonus Hub)
-        comp_lbl = f"Complete  {cp_count}/98"
-        comp_s = render_outlined_text(bf, comp_lbl, color=(235, 248, 255), outline_color=(14, 30, 64), outline_px=2)
-        screen.blit(comp_s, (vp.right - comp_s.get_width() - int(vp.w * 0.04), top_y))
-
+        arr_spr = assets.get("cfg_arrow_r")
+        arr_sz = max(9, int(12 * sy))
         rects: List[pygame.Rect] = []
-        full_w = int(vp.w * 0.22)
-        lock_w = int(vp.w * 0.095)
-        for i, (lbl, unlocked, _desc) in enumerate(items):
+        for i, (lbl, unlocked, has_sub, _desc) in enumerate(items):
             ry = top_y + i * (row_h + gap)
-            pygame.draw.line(screen, (235, 245, 255), (tree_x, ry + row_h // 2), (tree_x + 12, ry + row_h // 2), 2)
+            mid_y = ry + row_h // 2
+            tick_end = tree_x + int(12 * sx)
+            pygame.draw.line(screen, (242, 248, 255, line_a), (tree_x, mid_y), (tick_end, mid_y), 2)
             disp = lbl if unlocked else "???"
-            bw = full_w if unlocked else lock_w
-            r = pygame.Rect(tree_x + 12, ry, bw, row_h)
-            rects.append(r)
             hov = i == self.bonus_cursor
 
-            box = pygame.Surface((r.w, r.h), pygame.SRCALPHA)
-            if hov:
-                if not unlocked:
-                    fill_col = (28, 36, 60, 225)
-                elif i in (0, 1):
-                    fill_col = (182, 40, 52, 232)
+            sh_lbl = serif_f.render(disp, True, (18, 42, 86))
+            sh_lbl.set_alpha(int(180 * open_p))
+            fg_lbl = serif_f.render(disp, True, (255, 255, 255) if unlocked else (210, 226, 248))
+            if open_p < 0.99:
+                fg_lbl.set_alpha(int(255 * open_p))
+            bw = max(int(48 * sx), fg_lbl.get_width() + int(18 * sx))
+            r = pygame.Rect(tick_end, ry, bw, row_h)
+            rects.append(r)
+
+            self._draw_og_config_box(screen, r, active=(hov and unlocked), assets=assets, open_p=open_p, border_active=hov)
+            tx = r.x + (r.w - fg_lbl.get_width()) // 2
+            ty = r.centery - fg_lbl.get_height() // 2
+            screen.blit(sh_lbl, (tx + 1, ty + 1))
+            screen.blit(fg_lbl, (tx, ty))
+
+            if unlocked and has_sub:
+                ax = r.right + int(4 * sx)
+                ay = mid_y - arr_sz // 2
+                if isinstance(arr_spr, pygame.Surface):
+                    screen.blit(self._get_scaled(arr_spr, (arr_sz, arr_sz), int((255 if hov else 190) * open_p)), (ax, ay))
                 else:
-                    fill_col = (12, 16, 26, 242)
-            else:
-                fill_col = (68, 126, 192, 145) if unlocked else (58, 98, 155, 115)
-            box.fill(fill_col)
-            bd_col = (255, 255, 255, 245) if hov else (220, 238, 255, 200)
-            pygame.draw.rect(box, bd_col, (0, 0, r.w, r.h), 1)
-            screen.blit(box, r.topleft)
+                    pygame.draw.polygon(screen, (245, 250, 255), [(ax, mid_y - 4), (ax + 6, mid_y), (ax, mid_y + 4)])
 
-            txt_col = (255, 255, 255) if unlocked else (210, 225, 245)
-            ts = render_outlined_text(bf, disp, color=txt_col, outline_color=(10, 18, 38), outline_px=1)
-            screen.blit(ts, (r.x + int(vp.w * 0.012), r.centery - ts.get_height() // 2))
-
-            if unlocked and (hov or i in (0, 2)):
-                ax = r.right + int(vp.w * 0.008)
-                ay = r.centery
-                pygame.draw.polygon(screen, (245, 250, 255), [(ax, ay - 4), (ax + 6, ay), (ax, ay + 4)])
-
-        if self.bonus_idle_t >= 2.5:
-            fade_p = min(1.0, (self.bonus_idle_t - 2.5) / 0.25)
-            cur_idx = self.bonus_cursor % len(items)
-            _lbl, unlocked, desc = items[cur_idx]
-            msg = desc if unlocked else "本編をクリアすると解放されます\n（または F1 でプレビュー切替）"
-            help_rect = pygame.Rect(vp.x + int(vp.w * 0.34), vp.y + int(vp.h * 0.63), int(vp.w * 0.63), int(vp.h * 0.31))
-            if fade_p >= 0.99:
-                self._draw_ps2_help_box(screen, help_rect, hf, msg)
-            else:
-                tmp = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-                self._draw_ps2_help_box(tmp, help_rect, hf, msg)
-                tmp.set_alpha(int(255 * fade_p))
-                screen.blit(tmp, (0, 0))
+        # --- Immediate OG Periwinkle Help Box on lower right ---
+        cur_idx = self.bonus_cursor % len(items)
+        _lbl, unlocked, _sub, desc = items[cur_idx]
+        msg = desc if unlocked else "本編をクリアすると解放されます\n（または F1 でプレビュー切替）"
+        help_rect = pygame.Rect(vp.x + int(206 * sx), vp.y + int(276 * sy), int(414 * sx), int(150 * sy))
+        if open_p >= 0.99:
+            self._draw_ps2_help_box(screen, help_rect, hf, msg)
+        else:
+            tmp = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+            self._draw_ps2_help_box(tmp, help_rect, hf, msg)
+            tmp.set_alpha(int(255 * open_p))
+            screen.blit(tmp, (0, 0))
         return rects
 
     def draw_ending_movie(

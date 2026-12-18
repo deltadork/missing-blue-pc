@@ -96,6 +96,7 @@ class SceneCompositor:
         self._wipe_prev_u16: Optional[np.ndarray] = None
         self._wipe_mask_i16: Optional[np.ndarray] = None
         self._title_bg_surf: Optional[pygame.Surface] = None
+        self._tonkin_splash_surf: Optional[pygame.Surface] = None
         self._title_assets: Optional[Dict[str, object]] = None
         self._nameplate_sheet: Optional[np.ndarray] = None
         self._nameplate_cache: Dict[int, pygame.Surface] = {}
@@ -133,6 +134,7 @@ class SceneCompositor:
         self.sprite_rgba: Dict[int, np.ndarray] = {}
         self.prev_sprite_rgba: Dict[int, np.ndarray] = {}
         self._sprite_blend_box: Dict[int, Tuple[int, int, int, int]] = {}
+        self._sprite_blend_prep: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[pygame.Surface]]] = {}
         self.sprite_alpha: Dict[int, float] = {}
         self.sprite_speed: Dict[int, float] = {}
 
@@ -179,10 +181,30 @@ class SceneCompositor:
             pass
         return None
 
+    def get_tonkin_splash(self) -> Optional[pygame.Surface]:
+        """Fast standalone loader for AQDATA[25]#0 Tonkin House splash so launch never waits on AQDATA[2/3/21]."""
+        if self._tonkin_splash_surf is not None:
+            return self._tonkin_splash_surf
+        try:
+            with self._asset_lock:
+                dec25 = decompress_pfw3(self.data_arc.read_raw(25))
+            off25 = dec25.find(b"TIM2")
+            if off25 >= 0:
+                self._tonkin_splash_surf = _rgba_to_surface(decode_tim2(dec25[off25:]))
+        except Exception:
+            pass
+        return self._tonkin_splash_surf
+
     def get_title_assets(self) -> Dict[str, object]:
         """Extract all official PS2 title intro frames, menu sprites, and page-flip icons from AQDATA."""
         if self._title_assets is not None:
             return self._title_assets
+        with self._asset_lock:
+            if self._title_assets is not None:
+                return self._title_assets
+            return self._load_title_assets_locked()
+
+    def _load_title_assets_locked(self) -> Dict[str, object]:
         assets: Dict[str, object] = {}
         try:
             dec2 = decompress_pfw3(self.data_arc.read_raw(2))
@@ -197,11 +219,11 @@ class SceneCompositor:
             for i in range(min(4, len(tim2_list))):
                 assets[f"intro_{i}"] = _rgba_to_surface(tim2_list[i])
             if len(tim2_list) >= 4:
-                # Menu BG: slightly deeper blue wash over intro_3 for crisp menu contrast (matches PS2)
+                # Menu BG: neutral silver-slate darkening over intro_3 so caustics stay silvery-white against deep navy (matches PS2)
                 m_arr = tim2_list[3].astype(np.float32)
-                m_arr[:, :, 0] = np.clip(m_arr[:, :, 0] * 0.56 + 14.0, 0, 255)
-                m_arr[:, :, 1] = np.clip(m_arr[:, :, 1] * 0.68 + 32.0, 0, 255)
-                m_arr[:, :, 2] = np.clip(m_arr[:, :, 2] * 0.85 + 62.0, 0, 255)
+                m_arr[:, :, 0] = np.clip(m_arr[:, :, 0] * 0.67, 0, 255)
+                m_arr[:, :, 1] = np.clip(m_arr[:, :, 1] * 0.70, 0, 255)
+                m_arr[:, :, 2] = np.clip(m_arr[:, :, 2] * 0.78, 0, 255)
                 assets["menu_bg"] = _rgba_to_surface(m_arr.astype(np.uint8))
             if len(tim2_list) >= 5:
                 sh = tim2_list[4]
@@ -239,10 +261,10 @@ class SceneCompositor:
                 pause_crops = {
                     "pause_bar_idle": (0, 0, 208, 41),
                     "pause_bar_active": (0, 44, 208, 95),
-                    "pause_item_config": (0, 95, 208, 153),
-                    "pause_item_load": (0, 156, 208, 202),
-                    "pause_item_3dmap": (0, 202, 208, 253),
-                    "pause_item_save": (0, 253, 208, 308),
+                    "pause_item_config": (0, 105, 208, 152),
+                    "pause_item_load": (0, 159, 208, 205),
+                    "pause_item_3dmap": (0, 212, 208, 257),
+                    "pause_item_save": (0, 263, 208, 309),
                     "ps2_btn_circle": (52, 308, 78, 338),
                     "ps2_btn_cross": (78, 308, 104, 338),
                     "ps2_btn_square": (104, 308, 130, 338),
@@ -270,15 +292,49 @@ class SceneCompositor:
                 gmask = ((gx - gw * 0.5) ** 2 + (gy - gh * 0.5) ** 2) > (min(gw, gh) * 0.46) ** 2
                 glow[gmask, 3] = 0
                 assets["orb_glow"] = _rgba_to_surface(glow)
+                aq21_crops = {
+                    "cfg_voice": (0, 0, 72, 24),
+                    "cfg_bgm": (72, 0, 136, 24),
+                    "cfg_se": (0, 24, 40, 48),
+                    "cfg_message": (40, 24, 144, 48),
+                    "cfg_on": (96, 72, 136, 96),
+                    "cfg_off": (96, 96, 144, 120),
+                    "cfg_default": (0, 168, 96, 192),
+                    "cfg_save": (152, 192, 216, 216),
+                    "cfg_load": (216, 192, 280, 216),
+                    "cfg_arrow_r": (112, 126, 125, 139),
+                    "cfg_frame_l": (168, 264, 176, 288),
+                    "cfg_frame_m": (176, 264, 200, 288),
+                    "sl_blue_bar": (156, 0, 286, 25),
+                    "sl_prologue": (296, 0, 426, 25),
+                    "sl_epilogue": (432, 0, 562, 25),
+                    "sl_arrow_up": (574, 27, 598, 51),
+                    "sl_arrow_down": (599, 27, 624, 51),
+                    "sl_file": (502, 104, 590, 128),
+                    "sl_memo": (515, 130, 573, 146),
+                    "sl_route_rate": (156, 130, 312, 156),
+                    "sl_clear_cnt": (338, 130, 494, 156),
+                    "sl_play_time": (208, 156, 364, 182),
+                    "sl_cg_rate": (390, 156, 546, 182),
+                    "bonus_complete": (524, 289, 640, 316),
+                }
+                for key, (x0, y0, x1, y1) in aq21_crops.items():
+                    assets[key] = _rgba_to_surface(np.ascontiguousarray(rgba21[y0:y1, x0:x1]))
+                if "cfg_frame_l" in assets:
+                    assets["cfg_frame_r"] = pygame.transform.flip(assets["cfg_frame_l"], True, False)
         except Exception:
             pass
-        try:
-            dec25 = decompress_pfw3(self.data_arc.read_raw(25))
-            off25 = dec25.find(b"TIM2")
-            if off25 >= 0:
-                assets["tonkin_splash"] = _rgba_to_surface(decode_tim2(dec25[off25:]))
-        except Exception:
-            pass
+        if self._tonkin_splash_surf is not None:
+            assets["tonkin_splash"] = self._tonkin_splash_surf
+        else:
+            try:
+                dec25 = decompress_pfw3(self.data_arc.read_raw(25))
+                off25 = dec25.find(b"TIM2")
+                if off25 >= 0:
+                    self._tonkin_splash_surf = _rgba_to_surface(decode_tim2(dec25[off25:]))
+                    assets["tonkin_splash"] = self._tonkin_splash_surf
+            except Exception:
+                pass
         self._title_assets = assets
         return assets
 
@@ -556,20 +612,39 @@ class SceneCompositor:
         else:
             if old_surf is not None:
                 self.prev_sprite_surfs[slot] = old_surf
+            self._sprite_blend_prep.pop(slot, None)
             if old_rgba is not None:
                 self.prev_sprite_rgba[slot] = old_rgba
                 if new_rgba is not None and old_rgba.shape == new_rgba.shape:
-                    union_a = (old_rgba[:, :, 3] > 0) | (new_rgba[:, :, 3] > 0)
-                    ys = np.flatnonzero(union_a.any(axis=1))
-                    xs = np.flatnonzero(union_a.any(axis=0))
+                    diff_m = np.any(old_rgba != new_rgba, axis=2)
+                    ys = np.flatnonzero(diff_m.any(axis=1))
+                    xs = np.flatnonzero(diff_m.any(axis=0))
                     if len(ys) and len(xs):
-                        self._sprite_blend_box[slot] = (int(ys[0]), int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1)
+                        y0, y1, x0, x1 = int(ys[0]), int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1
+                        self._sprite_blend_box[slot] = (y0, y1, x0, x1)
+                        p_sub = old_rgba[y0:y1, x0:x1]
+                        c_sub = new_rgba[y0:y1, x0:x1]
+                        base_s = surf.copy()
+                        base_s.fill((0, 0, 0, 0), pygame.Rect(x0, y0, x1 - x0, y1 - y0))
+                        self._sprite_blend_prep[slot] = (
+                            np.ascontiguousarray(p_sub[:, :, :3], dtype=np.uint16),
+                            np.ascontiguousarray(c_sub[:, :, :3], dtype=np.uint16),
+                            np.ascontiguousarray(p_sub[:, :, 3:4], dtype=np.uint16),
+                            np.ascontiguousarray(c_sub[:, :, 3:4], dtype=np.uint16),
+                            base_s,
+                        )
+                    else:
+                        self.prev_sprite_surfs.pop(slot, None)
+                        self.prev_sprite_rgba.pop(slot, None)
+                        self.sprite_alpha[slot] = 1.0
+                        return
             self.sprite_alpha[slot] = 0.0
 
     def hide_char(self, slot: int, instant: bool = False, speed: int = 0) -> None:
         self.sprites.pop(slot, None)
         self.prev_sprite_surfs.pop(slot, None)
         self.prev_sprite_rgba.pop(slot, None)
+        self._sprite_blend_prep.pop(slot, None)
         if instant:
             self.sprite_layers.pop(slot, None)
             self.sprite_surfs.pop(slot, None)
@@ -592,6 +667,8 @@ class SceneCompositor:
         self.prev_sprite_surfs.clear()
         self.sprite_rgba.clear()
         self.prev_sprite_rgba.clear()
+        self._sprite_blend_box.clear()
+        self._sprite_blend_prep.clear()
         self.sprite_alpha.clear()
         self.sprite_speed.clear()
 
@@ -896,25 +973,28 @@ class SceneCompositor:
                 and prev_rgba.shape == cur_rgba.shape
                 and 0.0 < alpha < 0.99
             ):
-                # Premultiplied-alpha crossfade cropped to tight sprite bbox (100% solid overlap, zero ghosting)
+                # Premultiplied-alpha crossfade cropped to changed diff bbox using pure uint16 math (zero ghosting)
                 y0, y1, x0, x1 = self._sprite_blend_box.get(slot, (0, cur_rgba.shape[0], 0, cur_rgba.shape[1]))
-                p_sub = prev_rgba[y0:y1, x0:x1]
-                c_sub = cur_rgba[y0:y1, x0:x1]
-                t_i = int(alpha * 256)
+                prep = self._sprite_blend_prep.get(slot)
+                if prep is not None:
+                    p_rgb, c_rgb, a0, a1, base_s = prep
+                    if base_s is not None:
+                        self.canvas.blit(base_s, (x_off, 0))
+                else:
+                    p_sub = prev_rgba[y0:y1, x0:x1]
+                    c_sub = cur_rgba[y0:y1, x0:x1]
+                    p_rgb = p_sub[:, :, :3].astype(np.uint16)
+                    c_rgb = c_sub[:, :, :3].astype(np.uint16)
+                    a0 = p_sub[:, :, 3:4].astype(np.uint16)
+                    a1 = c_sub[:, :, 3:4].astype(np.uint16)
+                t_i = max(1, min(255, int(alpha * 256)))
                 inv = 256 - t_i
-                a0 = p_sub[:, :, 3:4].astype(np.uint32)
-                a1 = c_sub[:, :, 3:4].astype(np.uint32)
-                w0 = a0 * inv
-                w1 = a1 * t_i
+                w0 = (a0 * inv) >> 8
+                w1 = (a1 * t_i) >> 8
                 wsum = w0 + w1
-                out = np.zeros_like(c_sub)
-                mask = wsum[:, :, 0] > 0
-                if np.any(mask):
-                    w0m = w0[mask]
-                    w1m = w1[mask]
-                    ws = wsum[mask]
-                    out[mask, :3] = ((p_sub[mask, :3].astype(np.uint32) * w0m + c_sub[mask, :3].astype(np.uint32) * w1m) // ws).astype(np.uint8)
-                    out[mask, 3] = (ws[:, 0] >> 8).astype(np.uint8)
+                out = np.empty((y1 - y0, x1 - x0, 4), dtype=np.uint8)
+                out[:, :, :3] = ((p_rgb * w0 + c_rgb * w1) // np.maximum(wsum, 1)).astype(np.uint8)
+                out[:, :, 3] = wsum[:, :, 0].astype(np.uint8)
                 self.canvas.blit(_rgba_to_surface(out), (x0 + x_off, y0))
             elif prev_surf is not None and alpha < 0.99:
                 p_tmp = prev_surf.copy()

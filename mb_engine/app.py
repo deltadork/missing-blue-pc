@@ -139,6 +139,8 @@ class MissingBlueApp:
         self.auto_timer: float = 0.0
         self.skip_toggle: bool = False
         self.skip_timer: float = 0.0
+        self.current_line_read: bool = False
+        self._dragging_opt_bar: Optional[int] = None
 
         self.last_voice_id: Optional[int] = None
         self.current_bgm_id: Optional[int] = None
@@ -170,13 +172,14 @@ class MissingBlueApp:
         self._sysdata_fade_t: float = 0.0
         self._newgame_fade_t: Optional[float] = None
         self._prewarm_pool = ThreadPoolExecutor(max_workers=1)
-        self._flowchart_data_future = self._prewarm_pool.submit(build_flowchart_data, self.exe_arc, self.data_arc)
+        self._flowchart_data_future = None
         self._bonus_index: Optional[BonusIndex] = None
-        self._bonus_index_future = self._prewarm_pool.submit(build_bonus_index, self.exe_arc)
+        self._bonus_index_future = None
         if skip_opening:
             self._enter_title(play_intro=True)
         else:
             self.audio.prewarm_bgm(1)
+            self._prewarm_pool.submit(self.scene.get_title_assets)
             self._start_tonkin_splash()
 
     def _start_tonkin_splash(self) -> None:
@@ -278,19 +281,20 @@ class MissingBlueApp:
     def _prewarm_upcoming(self) -> None:
         code = self.vm.code
         pc = self.vm.pc
-        n = min(len(code), pc + 640)
+        n = min(len(code), pc + 1400)
         bgs: List[int] = []
         chars: List[int] = []
         wipes: List[int] = []
         pcms: List[int] = []
+        bgms: List[int] = []
         hops = 0
-        while pc < n and hops < 120:
+        while pc < n and hops < 220:
             hops += 1
             op = code[pc]
             pc += 1
             if op == 0x19 and pc + 3 <= len(code):
                 pc = int.from_bytes(code[pc : pc + 3], "little")
-                n = min(len(code), pc + 480)
+                n = min(len(code), pc + 960)
                 continue
             if op in (0x20, 0x21, 0x22, 0x23, 0x2F, 0x44):
                 break
@@ -306,6 +310,8 @@ class MissingBlueApp:
                 bgs.append(int.from_bytes(code[pc : pc + 2], "little") & 0x0FFF)
             elif op == 0x55:
                 chars.append(int.from_bytes(code[pc : pc + 2], "little") & 0x0FFF)
+            elif op in (0x60, 0x61):
+                bgms.append(code[pc] & 0x7F)
             elif op == 0x65:
                 pcms.append(int.from_bytes(code[pc : pc + 2], "little"))
             elif op == 0x64:
@@ -323,6 +329,8 @@ class MissingBlueApp:
                 elif fx == 0x28:
                     wipes.append(12)
             pc += sz
+        for bid in bgms:
+            self.audio.preload_bgm(bid)
         if bgs or chars or wipes or pcms:
             def _job() -> None:
                 self.scene.prewarm_assets(bgs, chars, wipes)
@@ -517,6 +525,7 @@ class MissingBlueApp:
             particle_mode=self.scene.particle_mode,
         )
         write_save(st)
+        save_read_lines(self.read_lines)
         if self._saves_cache is not None and 0 <= slot < len(self._saves_cache):
             self._saves_cache[slot] = st
         self.ui.notify("クイックセーブしました" if slot == 0 else f"File {slot:02d} にセーブしました")
@@ -608,6 +617,8 @@ class MissingBlueApp:
         self.ui.hidden = False
         self.active_choices = None
         self.wait_timer = 0.0
+        self.skip_toggle = False
+        self.current_line_read = (self.vm.script_id, self.vm.pc) in self.read_lines if self.waiting_click else False
         self._hooked_for_line = True
         self.ui.mode = "adv"
         if not self.waiting_click:
@@ -651,11 +662,18 @@ class MissingBlueApp:
                 self.pending_newline = bool(p.get("newline"))
                 self.pending_clear = bool(p.get("clear"))
                 self.auto_timer = 0.0
+                line_key = (self.vm.script_id, self.vm.pc)
+                was_read = line_key in self.read_lines
+                self.current_line_read = was_read
                 if self.current_text:
                     self.backlog.append(BacklogEntry(self.current_text, self.last_voice_id))
                     if len(self.backlog) > 200:
                         self.backlog.pop(0)
-                    self.read_lines.add((self.vm.script_id, self.vm.pc))
+                if self.skip_toggle and self.settings.skip_read_only and not was_read and not self._is_force_skipping():
+                    self.skip_toggle = False
+                    self.skip_timer = 0.0
+                    if self.last_voice_id is not None:
+                        self.audio.play_voice(self.last_voice_id)
                 self._push_history()
                 self._prewarm_upcoming()
             elif k == "ips_arm":
@@ -667,7 +685,8 @@ class MissingBlueApp:
                 self.active_choices = p["choices"]
                 self.choice_cursor = 0
                 self.auto_mode = False
-                self.skip_toggle = False
+                if self.settings.skip_stop_on_choice:
+                    self.skip_toggle = False
                 self._prewarm_upcoming()
             elif k == "wait":
                 if self._is_skipping():
@@ -812,9 +831,34 @@ class MissingBlueApp:
             elif k == "sys_72":
                 continue
 
-    def _is_skipping(self) -> bool:
+    def _is_force_skipping(self) -> bool:
         mods = pygame.key.get_mods()
-        return self.skip_toggle or bool(mods & pygame.KMOD_CTRL)
+        return bool(mods & pygame.KMOD_CTRL)
+
+    def _is_skipping(self) -> bool:
+        if self.active_choices is not None:
+            return False
+        if self._is_force_skipping():
+            return True
+        if not self.skip_toggle:
+            return False
+        if self.settings.skip_read_only and self.waiting_click and not self.current_line_read:
+            return False
+        return True
+
+    def _toggle_auto_skip(self) -> None:
+        if self.skip_toggle:
+            self.skip_toggle = False
+            self.skip_timer = 0.0
+            return
+        if self.active_choices is not None and self.settings.skip_stop_on_choice:
+            return
+        if self.settings.skip_read_only and self.waiting_click and not self.current_line_read:
+            self.ui.notify("未読テキストです (Ctrlで強制スキップ)")
+            return
+        self.skip_toggle = True
+        self.auto_mode = False
+        self.skip_timer = 0.0
 
     def _on_ips_action(self) -> None:
         if not self.ips_ready or not self.waiting_click:
@@ -844,6 +888,8 @@ class MissingBlueApp:
             self.visible_chars = len(self.current_text)
             return
         if self.waiting_click:
+            if self.current_text and not self._is_force_skipping():
+                self.read_lines.add((self.vm.script_id, self.vm.pc))
             if self.ips_ready:
                 self.vm.cancel_ips()
                 self.ips_ready = False
@@ -866,18 +912,37 @@ class MissingBlueApp:
         elif row == 2:
             s.fast_pacing = not s.fast_pacing
         elif row == 3:
-            s.texthooker = not s.texthooker
+            s.skip_read_only = not s.skip_read_only
         elif row == 4:
-            s.bgm_volume = round(max(0.0, min(1.0, s.bgm_volume + delta * 0.05)), 2)
+            s.skip_stop_on_choice = not s.skip_stop_on_choice
         elif row == 5:
-            s.voice_volume = round(max(0.0, min(1.0, s.voice_volume + delta * 0.05)), 2)
+            s.texthooker = not s.texthooker
         elif row == 6:
+            s.bgm_volume = round(max(0.0, min(1.0, s.bgm_volume + delta * 0.05)), 2)
+        elif row == 7:
+            s.voice_volume = round(max(0.0, min(1.0, s.voice_volume + delta * 0.05)), 2)
+        elif row == 8:
             s.sfx_volume = round(max(0.0, min(1.0, s.sfx_volume + delta * 0.05)), 2)
-        elif row == 7 and self.ui.fonts:
+        elif row == 9 and self.ui.fonts:
             s.font_index = (s.font_index + delta) % len(self.ui.fonts)
             self.ui.reload_fonts()
-        elif row == 8:
+        elif row == 10:
             self._toggle_fullscreen()
+        self.audio.set_volumes(s.bgm_volume, s.voice_volume, s.sfx_volume)
+        save_settings(s)
+
+    def _set_volume_from_bar(self, row: int, mouse_x: int, bar_rect: pygame.Rect) -> None:
+        s = self.settings
+        raw = (mouse_x - (bar_rect.x + 2)) / max(1, bar_rect.w - 4)
+        val = round(max(0.0, min(1.0, raw)) * 20.0) / 20.0
+        if row == 6:
+            s.bgm_volume = round(val, 2)
+        elif row == 7:
+            s.voice_volume = round(val, 2)
+        elif row == 8:
+            s.sfx_volume = round(val, 2)
+        else:
+            return
         self.audio.set_volumes(s.bgm_volume, s.voice_volume, s.sfx_volume)
         save_settings(s)
 
@@ -904,6 +969,7 @@ class MissingBlueApp:
             self.ui.mode = "bonus"
             self.ui.bonus_submode = "hub"
             self.ui.bonus_cursor = 0
+            self.ui.bonus_open_t = 0.0
             self.ui.bonus_idle_t = 0.0
             self.ui.cg_viewing = None
             self.ui.playing_test_id = None
@@ -1050,6 +1116,8 @@ class MissingBlueApp:
         self._advance_vm()
 
     def _open_pause_menu(self) -> None:
+        self.skip_toggle = False
+        self.auto_mode = False
         self.ui.mode = "menu"
         self.ui.menu_cursor = 0
         self.ui.menu_open_t = 0.0
@@ -1188,6 +1256,7 @@ class MissingBlueApp:
                                 if self.ui.title_cursor != i:
                                     self.ui.title_cursor = i
                                     self.ui.title_ripple_t = 0.0
+                                    self.ui.spawn_title_ripple(strength=11.0, radius=2.0)
                                     self.audio.play_ui_sfx("move")
                                 break
                     elif self.ui.mode == "sysdata_prompt":
@@ -1198,6 +1267,10 @@ class MissingBlueApp:
                                     self.audio.play_ui_sfx("move")
                                 break
                     elif self.ui.mode == "options":
+                        if self._dragging_opt_bar is not None and pygame.mouse.get_pressed()[0]:
+                            bar_r = self.ui.opt_bar_rects.get(self._dragging_opt_bar)
+                            if bar_r is not None:
+                                self._set_volume_from_bar(self._dragging_opt_bar, event.pos[0], bar_r)
                         for i, r in enumerate(opt_rects):
                             if r.collidepoint(event.pos):
                                 if self.ui.opt_cursor != i:
@@ -1242,10 +1315,12 @@ class MissingBlueApp:
                         if k == pygame.K_UP:
                             self.ui.title_cursor = (self.ui.title_cursor - 1) % len(title_items)
                             self.ui.title_ripple_t = 0.0
+                            self.ui.spawn_title_ripple(strength=11.0, radius=2.0)
                             self.audio.play_ui_sfx("move")
                         elif k == pygame.K_DOWN:
                             self.ui.title_cursor = (self.ui.title_cursor + 1) % len(title_items)
                             self.ui.title_ripple_t = 0.0
+                            self.ui.spawn_title_ripple(strength=11.0, radius=2.0)
                             self.audio.play_ui_sfx("move")
                         elif k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_z):
                             self._activate_title(self.ui.title_cursor)
@@ -1275,23 +1350,31 @@ class MissingBlueApp:
                                     self.vm.resolve_choice(cid)
                                     self._advance_vm()
                             else:
-                                self._on_advance_action()
+                                if self.skip_toggle:
+                                    self.skip_toggle = False
+                                else:
+                                    self._on_advance_action()
                         elif k == pygame.K_UP and self.active_choices:
                             self.choice_cursor = (self.choice_cursor - 1) % len(self.active_choices)
                             self.audio.play_ui_sfx("move")
                         elif k in (pygame.K_UP, pygame.K_PAGEUP):
+                            self.skip_toggle = False
                             self.ui.mode = "backlog"
                             self.ui.backlog_scroll = 0
                         elif k in (pygame.K_ESCAPE, pygame.K_x):
                             self._open_pause_menu()
-                        elif k in (pygame.K_i, pygame.K_e) and self.ips_ready and self.waiting_click and not self.active_choices:
+                        elif k == pygame.K_i and self.ips_ready and self.waiting_click and not self.active_choices:
+                            self.skip_toggle = False
                             self._on_ips_action()
                         elif k == pygame.K_BACKSPACE:
+                            self.skip_toggle = False
                             self._step_back_one()
-                        elif k == pygame.K_TAB:
-                            self.skip_toggle = not self.skip_toggle
+                        elif k in (pygame.K_e, pygame.K_TAB):
+                            self._toggle_auto_skip()
                         elif k == pygame.K_a:
                             self.auto_mode = not self.auto_mode
+                            if self.auto_mode:
+                                self.skip_toggle = False
                             self.auto_timer = 0.0
                         elif k == pygame.K_h:
                             self.ui.hidden = not self.ui.hidden
@@ -1420,11 +1503,11 @@ class MissingBlueApp:
                             self.audio.play_ui_sfx("cancel")
                             self.ui.mode = self.ui.return_mode
                         elif k == pygame.K_UP:
-                            self.ui.opt_cursor = (self.ui.opt_cursor - 1) % 9
+                            self.ui.opt_cursor = (self.ui.opt_cursor - 1) % 11
                             self.ui.opt_idle_t = 0.0
                             self.audio.play_ui_sfx("move")
                         elif k == pygame.K_DOWN:
-                            self.ui.opt_cursor = (self.ui.opt_cursor + 1) % 9
+                            self.ui.opt_cursor = (self.ui.opt_cursor + 1) % 11
                             self.ui.opt_idle_t = 0.0
                             self.audio.play_ui_sfx("move")
                         elif k == pygame.K_LEFT:
@@ -1588,6 +1671,8 @@ class MissingBlueApp:
                             self.ui.cg_cursor = max(0, min(len(cg_entries) - 1, self.ui.cg_cursor - event.y * 4))
 
                 elif event.type == pygame.MOUSEBUTTONUP:
+                    if event.button == 1:
+                        self._dragging_opt_bar = None
                     if self.ui.mode == "flowchart" and self._flowchart_viewer is not None and event.button in (1, 3):
                         act = self._flowchart_viewer.handle_mouse_up(
                             event.button,
@@ -1684,9 +1769,13 @@ class MissingBlueApp:
                                         self._advance_vm()
                                         break
                             elif self.ips_ready and self.ui.ips_btn_rect and self.ui.ips_btn_rect.collidepoint(event.pos):
+                                self.skip_toggle = False
                                 self._on_ips_action()
                             else:
-                                self._on_advance_action()
+                                if self.skip_toggle:
+                                    self.skip_toggle = False
+                                else:
+                                    self._on_advance_action()
                         elif self.ui.mode == "backlog":
                             for r, vid in voice_hits:
                                 if r.collidepoint(event.pos):
@@ -1735,8 +1824,19 @@ class MissingBlueApp:
                                 if r.collidepoint(event.pos):
                                     self.ui.opt_cursor = i
                                     self.ui.opt_idle_t = 0.0
-                                    self.audio.play_ui_sfx("confirm")
-                                    self._adjust_option(i, 1)
+                                    if i < len(self.ui.opt_minus_rects) and self.ui.opt_minus_rects[i].collidepoint(event.pos):
+                                        self.audio.play_ui_sfx("move")
+                                        self._adjust_option(i, -1)
+                                    elif i < len(self.ui.opt_plus_rects) and self.ui.opt_plus_rects[i].collidepoint(event.pos):
+                                        self.audio.play_ui_sfx("move")
+                                        self._adjust_option(i, 1)
+                                    elif i in self.ui.opt_bar_rects and self.ui.opt_bar_rects[i].collidepoint(event.pos):
+                                        self.audio.play_ui_sfx("move")
+                                        self._set_volume_from_bar(i, event.pos[0], self.ui.opt_bar_rects[i])
+                                        self._dragging_opt_bar = i
+                                    else:
+                                        self.audio.play_ui_sfx("confirm")
+                                        self._adjust_option(i, 1)
                                     break
                         elif self.ui.mode == "bonus":
                             sub = self.ui.bonus_submode
@@ -1815,7 +1915,7 @@ class MissingBlueApp:
             if self.ui.mode == "tonkin_splash":
                 self._tonkin_t += dt
                 self.ui.draw_tonkin_splash(
-                    self.screen, vp, self.scene.get_title_assets().get("tonkin_splash"), self._tonkin_t
+                    self.screen, vp, self.scene.get_tonkin_splash(), self._tonkin_t
                 )
                 if self._tonkin_t >= 3.80:
                     self._start_opening_movie()
@@ -1851,6 +1951,7 @@ class MissingBlueApp:
 
             if self.ui.mode == "title":
                 self.ui.title_ripple_t += dt
+                self.ui.update_title_water(dt)
                 self._title_fade_t += dt
                 title_rects = self.ui.draw_title(
                     self.screen,
@@ -1863,9 +1964,7 @@ class MissingBlueApp:
                 )
                 if self._title_fade_t < 0.55:
                     a = int((1.0 - self._title_fade_t / 0.55) * 255)
-                    fade = pygame.Surface((vp.w, vp.h), pygame.SRCALPHA)
-                    fade.fill((0, 0, 0, a))
-                    self.screen.blit(fade, vp.topleft)
+                    self.ui._blit_alpha_rect(self.screen, vp, (205, 212, 222, a))
                 self.ui.draw_toast(self.screen, vp)
                 pygame.display.flip()
                 continue
@@ -1898,9 +1997,16 @@ class MissingBlueApp:
                 t_bg = self.scene.get_title_bg()
                 sub = self.ui.bonus_submode
                 if sub == "hub":
+                    self.ui.bonus_open_t = min(1.0, self.ui.bonus_open_t + dt / 0.22)
                     self.ui.bonus_idle_t += dt
                     bonus_hub_rects = self.ui.draw_bonus_hub(
-                        self.screen, vp, t_bg, self.stats, len(self.back_arc), mouse_pos
+                        self.screen,
+                        vp,
+                        t_bg,
+                        self.stats,
+                        len(self.back_arc),
+                        mouse_pos,
+                        title_assets=self.scene.get_title_assets(),
                     )
                 elif sub == "cg":
                     if self.ui.cg_viewing is not None and self._cg_full_surf is not None:
@@ -2008,6 +2114,14 @@ class MissingBlueApp:
                         ips_ready=self.ips_ready,
                         mouse_pos=mouse_pos,
                     )
+                if self._is_skipping() and not self.ui.hidden:
+                    self.ui.draw_skip_indicator(
+                        self.screen,
+                        vp,
+                        pygame.time.get_ticks(),
+                        is_force=self._is_force_skipping(),
+                        read_only=self.settings.skip_read_only,
+                    )
             elif self.ui.mode == "backlog":
                 voice_hits = self.ui.draw_backlog(self.screen, vp, self.backlog, mouse_pos)
             elif self.ui.mode == "menu":
@@ -2030,20 +2144,39 @@ class MissingBlueApp:
                 )
             elif self.ui.mode in ("save", "load"):
                 title = "Save" if self.ui.mode == "save" else "Load"
+                sl_bg = self.scene.get_title_bg() if self.ui.return_mode == "title" else None
+                route_rate = int(min(100, round(len(self._get_visited_a0_blocks()) * 100.0 / 98.0)))
+                bidx = getattr(self, "_bonus_index", None)
+                cg_total = max(1, len(bidx.event_cgs)) if (bidx is not None and bidx.event_cgs) else 192
+                cg_rate = int(min(100, round(len(set(self.stats.seen_cgs)) * 100.0 / cg_total)))
+                stats_summary = {
+                    "route_rate": route_rate,
+                    "clears": self.stats.clears,
+                    "cg_rate": cg_rate,
+                    "play_seconds": self.stats.play_seconds,
+                }
                 save_rects = self.ui.draw_save_load(
                     self.screen,
                     vp,
                     title,
                     self._get_saves_cached(),
                     mouse_pos,
-                    bg_surf=self.scene.get_title_bg(),
+                    bg_surf=sl_bg,
                     thumb_fn=lambda st: self.scene.get_save_thumb(st.bg_id, st.sprites, st.sprite_layers, st.grayscale),
                     title_assets=self.scene.get_title_assets(),
+                    stats_summary=stats_summary,
                 )
             elif self.ui.mode == "options":
                 self.ui.opt_open_t = min(1.0, self.ui.opt_open_t + dt / 0.18)
                 self.ui.opt_idle_t += dt
-                opt_rects = self.ui.draw_options(self.screen, vp, mouse_pos, bg_surf=self.scene.get_title_bg())
+                opt_bg = self.scene.get_title_bg() if self.ui.return_mode == "title" else None
+                opt_rects = self.ui.draw_options(
+                    self.screen,
+                    vp,
+                    mouse_pos,
+                    bg_surf=opt_bg,
+                    title_assets=self.scene.get_title_assets(),
+                )
 
             self.ui.draw_toast(self.screen, vp)
             pygame.display.flip()

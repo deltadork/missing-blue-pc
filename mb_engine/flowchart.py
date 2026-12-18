@@ -273,7 +273,7 @@ class FlowchartAssets:
             if t >= 0:
                 tm2 = decode_tim2(dec20[t:])
                 self.tm2 = tm2
-                self.route_panel = _rgba_to_surface(np.ascontiguousarray(tm2[286:339, 25:224]))
+                self.route_panel = _rgba_to_surface(np.ascontiguousarray(tm2[288:339, 25:224]))
                 self.block_panel = _rgba_to_surface(np.ascontiguousarray(tm2[352:417, 30:224]))
                 self.scene_panel = _rgba_to_surface(np.ascontiguousarray(tm2[288:340, 451:640]))
                 for d in range(10):
