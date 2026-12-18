@@ -21,6 +21,9 @@ BASE_H = 448
 DISPLAY_W = 640
 DISPLAY_H = 480
 
+# Horizontal screen offsets for character slots (0=center, 1=left, 2=right)
+SLOT_X_OFFSET: Dict[int, int] = {0: 0, 1: -140, 2: 140}
+
 # Exact 55-entry speaker nameplate (u, v, w, h) table in AQDATA[23] (512x442), reversed from SLPS_250.51 @ 0x001954ac
 SPEAKER_PLATES: Dict[int, Tuple[int, int, int, int]] = {
     1: (0, 0, 130, 26), 2: (0, 260, 104, 26), 3: (0, 286, 104, 26), 4: (0, 26, 130, 26),
@@ -368,7 +371,7 @@ class SceneCompositor:
         for slot in sorted(sp_dict.keys(), key=lambda s: (lay_dict.get(s, 0), s)):
             csurf = self._load_char(sp_dict[slot])
             if csurf is not None:
-                comp.blit(csurf, (0, 0))
+                comp.blit(csurf, (SLOT_X_OFFSET.get(slot, 0), 0))
         thumb = pygame.transform.smoothscale(comp, (80, 56))
         if len(self._save_thumb_cache) > 48:
             self._save_thumb_cache.clear()
@@ -492,7 +495,7 @@ class SceneCompositor:
             self.fade_target = 0.0
             if self.fade_rate < 1.5:
                 self.fade_rate = 2.0
-        if bg_id != self.current_bg_id:
+        if bg_id != self.current_bg_id or (is_fx and hidden_by_fade):
             self.clear_chars()
         self.current_bg_id = bg_id
         arr = _to_grayscale_rgba(rgba) if self.grayscale_mode else rgba
@@ -882,6 +885,7 @@ class SceneCompositor:
 
         for slot in sorted(self.sprite_surfs.keys(), key=lambda s: (self.sprite_layers.get(s, 0), s)):
             surf = self.sprite_surfs[slot]
+            x_off = SLOT_X_OFFSET.get(slot, 0)
             alpha = max(0.0, min(1.0, self.sprite_alpha.get(slot, 1.0)))
             prev_surf = self.prev_sprite_surfs.get(slot)
             prev_rgba = self.prev_sprite_rgba.get(slot)
@@ -911,21 +915,21 @@ class SceneCompositor:
                     ws = wsum[mask]
                     out[mask, :3] = ((p_sub[mask, :3].astype(np.uint32) * w0m + c_sub[mask, :3].astype(np.uint32) * w1m) // ws).astype(np.uint8)
                     out[mask, 3] = (ws[:, 0] >> 8).astype(np.uint8)
-                self.canvas.blit(_rgba_to_surface(out), (x0, y0))
+                self.canvas.blit(_rgba_to_surface(out), (x0 + x_off, y0))
             elif prev_surf is not None and alpha < 0.99:
                 p_tmp = prev_surf.copy()
                 p_tmp.set_alpha(int((1.0 - alpha) * 255))
-                self.canvas.blit(p_tmp, (0, 0))
+                self.canvas.blit(p_tmp, (x_off, 0))
                 if alpha > 0.0:
                     tmp = surf.copy()
                     tmp.set_alpha(int(alpha * 255))
-                    self.canvas.blit(tmp, (0, 0))
+                    self.canvas.blit(tmp, (x_off, 0))
             elif alpha >= 0.99:
-                self.canvas.blit(surf, (0, 0))
+                self.canvas.blit(surf, (x_off, 0))
             elif alpha > 0.0:
                 tmp = surf.copy()
                 tmp.set_alpha(int(alpha * 255))
-                self.canvas.blit(tmp, (0, 0))
+                self.canvas.blit(tmp, (x_off, 0))
 
         # Draw refractive water ripple rings over the active underwater BG
         if self.water_fx_mode > 0 and self._ripples and self.bg_surf is not None:

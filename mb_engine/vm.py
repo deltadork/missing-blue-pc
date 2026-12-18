@@ -384,6 +384,8 @@ class ScriptVM:
                 while True:
                     raw = self._read_u16()
                     slot = (raw >> 14) & 3
+                    if slot == 3:  # SLPS_250.51 @ 0x13b84c maps slot 3 -> 1
+                        slot = 1
                     layer = (raw >> 12) & 3
                     char_id = raw & 0x0FFF
                     batch.append({"slot": slot, "layer": layer, "char_id": char_id})
@@ -395,7 +397,10 @@ class ScriptVM:
             elif op == 0x56:
                 slots = []
                 while True:
-                    slots.append(self._read_u8())
+                    sl = self._read_u8()
+                    if sl == 3:
+                        sl = 1
+                    slots.append(sl)
                     if self.pc < n and self.code[self.pc] == 0x56:
                         self.pc += 1
                     else:
